@@ -233,7 +233,7 @@ fun AiSettingsScreen(viewModel: NexusViewModel) {
             NexusCard {
                 SectionHeader(
                     "Fallback Gemini API Key (Opsional)",
-                    "Jika APK dari GitHub Actions ditolak App Check (403 / token debug belum terdaftar di Firebase Console), masukkan API key pribadi Anda. Disimpan terenkripsi AES-256-GCM di Android Keystore."
+                    "Jika Firebase belum aktif di APK GitHub atau ditolak App Check (403), masukkan API key pribadi Anda. Otomatis memakai model gemini-3.5-flash-lite (failover gemini-4-hydrogen) & disimpan terenkripsi AES-256-GCM di Android Keystore."
                 )
                 Spacer(Modifier.height(10.dp))
                 SecretInputField(

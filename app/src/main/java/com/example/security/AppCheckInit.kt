@@ -90,6 +90,9 @@ fun getAppCheckDebugToken(context: Context): String? {
 }
 
 fun getAppCheckModeSummary(context: Context): String {
+    if (FirebaseApp.getApps(context).isEmpty()) {
+        return "FIREBASE BELUM AKTIF (app/google-services.json tidak ditemukan di APK)"
+    }
     return if (BuildConfig.DEBUG) {
         val hasToken = getAppCheckDebugToken(context) != null
         if (hasToken) "DEBUG (Token tersedia)" else "DEBUG (Token belum dibuat)"
