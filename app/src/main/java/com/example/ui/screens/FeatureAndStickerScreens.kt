@@ -165,7 +165,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
             NexusCard {
                 SectionHeader(
                     "Sound Sticker Lab (WebP + Ogg/Opus)",
-                    "Buat stiker bersuara asli WhatsApp (EXIF sound-sha256 + Ogg/Opus hingga 60 dtk) dari Video atau Foto + File Audio."
+                    "Buat stiker bersuara asli WhatsApp (EXIF sound-sha256 + Ogg/Opus hingga 120 detik / ≤ 1 MB) dari Video atau Foto + File Audio."
                 )
                 Spacer(Modifier.height(10.dp))
                 SwitchSettingRow(
@@ -311,13 +311,14 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                                 )
                             }
                             Text(
-                                "WebP: ${formatBytes(r.webpSizeBytes)} | ${r.frameCount}f @ ${r.appliedFps}fps | ${r.appliedDimension}px | Q${r.appliedQuality}",
+                                "WebP: ${formatBytes(r.webpSizeBytes)} | ${r.frameCount}f @ ${r.appliedFps}fps | ${r.appliedDimension}px | Q${r.appliedQuality} | Durasi ${r.durationMs / 1000}d",
                                 style = MaterialTheme.typography.labelSmall
                             )
                             if (r.audioPath != null && File(r.audioPath).exists()) {
                                 val audExt = File(r.audioPath).extension.uppercase()
+                                val totalBytes = r.webpSizeBytes + r.audioSizeBytes
                                 Text(
-                                    "Audio ($audExt • ${r.audioDurationSec}d): ${formatBytes(r.audioSizeBytes)} ${if (!r.soundSha256.isNullOrBlank()) "• EXIF sound-sha256 OK" else ""}",
+                                    "Audio ($audExt • ${r.audioDurationSec}d): ${formatBytes(r.audioSizeBytes)} | Total: ${formatBytes(totalBytes)} / 1 MB ${if (!r.soundSha256.isNullOrBlank()) "• EXIF sound-sha256 OK" else ""}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.secondary
                                 )
@@ -527,14 +528,14 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                     title = "Potong Durasi Video Maksimal",
                     valueLabel = "${s.stickerMaxDurationSec} detik",
                     value = s.stickerMaxDurationSec.toFloat(),
-                    range = 2f..60f,
+                    range = 2f..120f,
                     onValueChange = { viewModel.updateSetting("stickerMaxDurationSec", it.roundToInt()) }
                 )
                 SliderSettingRow(
                     title = "Batas FPS Maksimal",
                     valueLabel = "${s.stickerMaxFps} fps",
                     value = s.stickerMaxFps.toFloat(),
-                    range = 4f..30f,
+                    range = 1f..30f,
                     onValueChange = { viewModel.updateSetting("stickerMaxFps", it.roundToInt()) }
                 )
                 SliderSettingRow(
@@ -544,7 +545,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                     range = 20f..100f,
                     onValueChange = { viewModel.updateSetting("stickerWebpQuality", it.roundToInt()) }
                 )
-                if (s.stickerMaxKb > 1024 || s.stickerMaxDurationSec > 10) {
+                if (s.stickerMaxKb > 1024) {
                     Spacer(Modifier.height(6.dp))
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -552,7 +553,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            "Peringatan kompatibilitas WhatsApp: stiker > 1024 KB atau > 10 detik mungkin ditolak saat dikirim sebagai stiker standar.",
+                            "Peringatan kompatibilitas WhatsApp: batas ukuran > 1024 KB (1 MB) dapat ditolak saat dikirim sebagai Sound Sticker.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.tertiary,
                             modifier = Modifier.padding(10.dp)

@@ -25,7 +25,8 @@ object AnimatedWebpEncoder {
         val height: Int,
         val frameCount: Int,
         val totalSizeBytes: Long,
-        val reason: String
+        val reason: String,
+        val totalDurationMs: Long = 0L
     )
 
     /**
@@ -52,7 +53,7 @@ object AnimatedWebpEncoder {
             if (extracted.alphaChunk != null || extracted.isLossless) {
                 hasAlpha = true
             }
-            extracted to frame.durationMs.coerceIn(20, 10_000)
+            extracted to frame.durationMs.coerceIn(20, 60_000)
         }
 
         val vp8xFlags = 0x02 or if (hasAlpha) 0x10 else 0x00
@@ -128,12 +129,13 @@ object AnimatedWebpEncoder {
         var height = 0
         var frameCount = 0
         var hasAnimChunk = false
+        var totalDurationMs = 0L
 
         while (offset + 8 <= bytes.size) {
             val fourCc = String(bytes, offset, 4, Charsets.US_ASCII)
             val size = readIntLE(bytes, offset + 4)
             if (size < 0 || offset + 8 + size > bytes.size) {
-                return ValidationReport(false, isAnimated, width, height, frameCount, file.length(), "Chunk $fourCc terpotong.")
+                return ValidationReport(false, isAnimated, width, height, frameCount, file.length(), "Chunk $fourCc terpotong.", totalDurationMs)
             }
             when (fourCc) {
                 "VP8X" -> if (size >= 10) {
@@ -143,7 +145,12 @@ object AnimatedWebpEncoder {
                     height = readUInt24LE(bytes, offset + 15) + 1
                 }
                 "ANIM" -> hasAnimChunk = true
-                "ANMF" -> frameCount++
+                "ANMF" -> {
+                    frameCount++
+                    if (size >= 16) {
+                        totalDurationMs += readUInt24LE(bytes, offset + 8 + 12).toLong()
+                    }
+                }
                 "VP8 ", "VP8L" -> if (frameCount == 0) frameCount = 1
             }
             offset += 8 + size + (size and 1)
@@ -152,11 +159,11 @@ object AnimatedWebpEncoder {
         val validAnim = !isAnimated || (hasAnimChunk && frameCount >= 2)
         val ok = frameCount >= 1 && validAnim
         val reason = if (ok) {
-            if (isAnimated) "Animated WebP valid ($frameCount frame, ${width}x$height)" else "Static WebP valid"
+            if (isAnimated) "Animated WebP valid ($frameCount frame, ${width}x$height, ${totalDurationMs}ms)" else "Static WebP valid"
         } else {
             "Struktur animasi WebP tidak lengkap (frame=$frameCount, ANIM=$hasAnimChunk)."
         }
-        return ValidationReport(ok, isAnimated, width, height, frameCount, file.length(), reason)
+        return ValidationReport(ok, isAnimated, width, height, frameCount, file.length(), reason, totalDurationMs)
     }
 
     private data class ExtractedFrame(

@@ -233,6 +233,26 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun logoutSession() {
+        viewModelScope.launch {
+            val res = backend.logoutSession()
+            _banner.value = ActionBanner(res.message, isError = !res.ok)
+        }
+    }
+
+    fun setCompanionProfile(profile: String) {
+        val normalized = if (profile.equals("ANDROID", true)) "ANDROID" else "CHROME"
+        viewModelScope.launch {
+            repo.updateSetting("companionProfile", normalized)
+            if (backend.status.value == ConnectionStatus.CONNECTED) {
+                backend.syncConfigToBackend()
+                _banner.value = ActionBanner("Profil diatur ke $normalized. Gunakan 'Reset Sesi' lalu pairing ulang agar efektif untuk ViewOnce.")
+            } else {
+                _banner.value = ActionBanner("Profil Companion diatur ke $normalized.")
+            }
+        }
+    }
+
     fun reconnect() {
         viewModelScope.launch {
             if (BackendMode.fromRaw(repo.getSettings().backendMode) == BackendMode.EMBEDDED &&
@@ -356,8 +376,9 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
                 val meta = mediaEngine.readVideoMetadata(tempInput)
                 val matrix = com.example.engine.media.AdaptiveFpsController.buildOptionsMatrix(
                     meta = meta,
-                    maxDurationSec = s.stickerMaxDurationSec,
-                    initialQuality = s.stickerWebpQuality
+                    maxDurationSec = s.stickerMaxDurationSec.coerceIn(2, 120),
+                    initialQuality = s.stickerWebpQuality,
+                    reservedAudioBytes = if (meta.hasAudio) 220_000L else 0L
                 )
                 _videoPresets.value = matrix
                 if (presetOverride != null) {
@@ -375,8 +396,9 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 _stickerResult.value = res
                 _banner.value = if (res.success) {
-                    val audTag = if (res.soundSha256 != null) " + OGG ${res.audioSizeBytes / 1024}KB" else ""
-                    ActionBanner("Selesai: ${res.webpSizeBytes / 1024} KB$audTag, ${res.frameCount} frame @ ${res.appliedFps}fps")
+                    val totalKb = (res.webpSizeBytes + res.audioSizeBytes) / 1024
+                    val audTag = if (res.soundSha256 != null) " + OGG ${res.audioSizeBytes / 1024}KB = Total ${totalKb}KB" else ""
+                    ActionBanner("Selesai: ${res.webpSizeBytes / 1024} KB$audTag (${res.durationMs / 1000}s, ${res.frameCount}f)")
                 } else {
                     ActionBanner(res.error ?: "Gagal encoding animated WebP.", isError = true)
                 }
@@ -438,7 +460,7 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
                         webpFile = File(path),
                         isAnimated = result.isAnimated,
                         audioFile = audioFile,
-                        audioSeconds = result.audioDurationSec.coerceIn(1, 60),
+                        audioSeconds = result.audioDurationSec.coerceIn(1, 120),
                         emoji = result.emoji
                     )
                 } else {

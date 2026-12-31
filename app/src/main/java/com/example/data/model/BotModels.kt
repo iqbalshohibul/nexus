@@ -52,6 +52,7 @@ data class BotSettings(
     // Core
     val botEnabled: Boolean = true,
     val backendMode: String = "EMBEDDED", // EMBEDDED, EXTERNAL
+    val companionProfile: String = "CHROME", // CHROME (stabil) | ANDROID (ViewOnce companion)
     val allowSelfChatCommands: Boolean = true,
     val prefix: String = ".",
     val ownerNumber: String = "",
@@ -71,10 +72,10 @@ data class BotSettings(
     val stickerAuthor: String = "NEXUS MD",
     val stickerTargetKb: Int = 850,
     val stickerMaxKb: Int = 1000,
-    val stickerMaxDurationSec: Int = 8,
+    val stickerMaxDurationSec: Int = 120,
     val stickerMaxFps: Int = 15,
     val stickerWebpQuality: Int = 72,
-    val stickerIncludeAudioOpus: Boolean = false,
+    val stickerIncludeAudioOpus: Boolean = true,
     val stickerOutputMode: String = "AUTO", // AUTO, MUTE, AUDIO, MP4, SPLIT, QUALITY
     val stickerAutoRetry: Boolean = true,
     // Anti-Delete settings

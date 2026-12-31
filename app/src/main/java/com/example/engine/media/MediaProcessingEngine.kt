@@ -252,20 +252,21 @@ class MediaProcessingEngine(private val context: Context) {
 
     /**
      * Extracts exact sequential frames at monotonic timestamps using [MediaMetadataRetriever.OPTION_CLOSEST]
-     * (never nearest-keyframe snapping which causes freeze/duplicate frame artifacts!).
+     * and assigns integer millisecond durations summing exactly to [trimDurationMs] (zero A/V drift).
      */
     suspend fun extractSequentialFramesAsWebp(
         videoFile: File,
         timestampsUs: List<Long>,
         targetWidth: Int,
         targetHeight: Int,
-        quality: Int
+        quality: Int,
+        trimDurationMs: Long = 0L
     ): List<WebpFrameChunk> = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
-        val frames = mutableListOf<WebpFrameChunk>()
+        val encodedFrames = mutableListOf<Pair<Long, ByteArray>>()
         try {
             retriever.setDataSource(videoFile.absolutePath)
-            timestampsUs.forEachIndexed { index, ptsUs ->
+            timestampsUs.forEach { ptsUs ->
                 val rawFrame: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     retriever.getScaledFrameAtTime(
                         ptsUs,
@@ -290,19 +291,27 @@ class MediaProcessingEngine(private val context: Context) {
                     }
                     val webp = encodeBitmapToWebpBytes(ensured, quality = quality, lossless = false)
                     ensured.recycle()
-                    val nextPtsUs = timestampsUs.getOrNull(index + 1)
-                    val durationMs = if (nextPtsUs != null) {
-                        ((nextPtsUs - ptsUs) / 1000L).toInt().coerceIn(33, 500)
-                    } else {
-                        frames.lastOrNull()?.durationMs ?: 100
-                    }
-                    frames.add(WebpFrameChunk(webpBytes = webp, durationMs = durationMs))
+                    encodedFrames.add(ptsUs to webp)
                 }
             }
         } finally {
             try { retriever.release() } catch (_: Exception) {}
         }
-        frames
+
+        if (encodedFrames.isEmpty()) return@withContext emptyList()
+        val resolvedTrimMs = if (trimDurationMs > 0L) {
+            trimDurationMs
+        } else {
+            val lastMs = (encodedFrames.last().first / 1000L) + 100L
+            lastMs.coerceAtLeast(encodedFrames.size * 33L)
+        }
+        val durations = AdaptiveFpsController.buildExactSyncedDurationsMs(
+            decodedPtsUs = encodedFrames.map { it.first },
+            trimDurationMs = resolvedTrimMs
+        )
+        encodedFrames.mapIndexed { idx, (_, bytes) ->
+            WebpFrameChunk(webpBytes = bytes, durationMs = durations[idx])
+        }
     }
 
     /**
@@ -376,15 +385,20 @@ class MediaProcessingEngine(private val context: Context) {
 
     /**
      * Extracts audio from any video/audio file and transcodes it into WhatsApp-native
-     * `audio/ogg; codecs=opus` via [OggOpusTranscoder], falling back to raw AAC M4A only if
-     * the device lacks an Opus encoder.
+     * `audio/ogg; codecs=opus` via [OggOpusTranscoder] with adaptive bitrate fitting [audioBudgetBytes].
      */
     suspend fun extractAudioTrack(
         inputFile: File,
-        maxDurationMs: Long
+        maxDurationMs: Long,
+        audioBudgetBytes: Long = OggOpusTranscoder.DEFAULT_AUDIO_BUDGET_BYTES
     ): ExtractedAudio? = withContext(Dispatchers.IO) {
         val oggTarget = createTempFile("stk_aud", "ogg")
-        val oggRes = OggOpusTranscoder.transcodeToOggOpus(inputFile, oggTarget, maxDurationMs)
+        val oggRes = OggOpusTranscoder.transcodeToOggOpus(
+            inputFile = inputFile,
+            outputOggFile = oggTarget,
+            maxDurationMs = maxDurationMs,
+            audioBudgetBytes = audioBudgetBytes
+        )
         if (oggRes != null && oggRes.file.exists() && oggRes.sizeBytes > 0L) {
             return@withContext ExtractedAudio(
                 file = oggRes.file,
@@ -421,7 +435,7 @@ class MediaProcessingEngine(private val context: Context) {
             } else {
                 maxDurationMs * 1000L
             }
-            val durSec = kotlin.math.ceil(min(durUs, maxDurationMs * 1000L) / 1_000_000.0).toInt().coerceIn(1, 60)
+            val durSec = kotlin.math.ceil(min(durUs, maxDurationMs * 1000L) / 1_000_000.0).toInt().coerceIn(1, 120)
 
             outFile = createTempFile("stk_aud", "m4a")
             muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)

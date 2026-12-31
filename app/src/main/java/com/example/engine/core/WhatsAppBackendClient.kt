@@ -201,6 +201,7 @@ class WhatsAppBackendClient(
 
         val payload = JSONObject().apply {
             put("phone", phoneCheck.normalizedDigits)
+            put("companionProfile", settings.companionProfile)
         }
 
         val request = authorizedRequestBuilder("$baseUrl/api/v1/pair")
@@ -350,6 +351,41 @@ class WhatsAppBackendClient(
         BackendResult(true, "Koneksi diputus.")
     }
 
+    suspend fun logoutSession(): BackendResult = withContext(Dispatchers.IO) {
+        manualDisconnect = true
+        reconnectJob?.cancel()
+        wsActive = false
+        webSocket?.close(1000, "Manual logout")
+        webSocket = null
+        val baseUrl = resolveActiveBaseUrl()
+        var backendOk = true
+        var backendMsg = "Sesi direset. Silakan pairing ulang."
+        if (SecurityUtils.isValidBackendUrl(baseUrl).first) {
+            try {
+                val req = authorizedRequestBuilder("$baseUrl/api/v1/logout")
+                    .post("{}".toRequestBody(jsonMedia))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        backendOk = false
+                        backendMsg = parseErrorMessage(resp.body?.string().orEmpty(), "HTTP ${resp.code}")
+                    }
+                }
+            } catch (e: Exception) {
+                backendOk = false
+                backendMsg = "Reset lokal selesai (backend tidak merespons: ${e.message})"
+            }
+        }
+        _status.value = ConnectionStatus.DISCONNECTED
+        _connectedJid.value = ""
+        _selfJid.value = ""
+        _pairingCode.value = ""
+        _lastError.value = null
+        repo.updateSession(jid = "", status = ConnectionStatus.DISCONNECTED, pairingCode = "", lastError = "")
+        repo.log("INFO", "Connection", "Sesi WhatsApp di-reset (logout) untuk re-pairing.")
+        BackendResult(backendOk, backendMsg)
+    }
+
     suspend fun sendTextMessage(chatJid: String, text: String, quotedId: String? = null): BackendResult =
         postBackendJson("/api/v1/send/text", JSONObject().apply {
             put("chatJid", normalizeTargetJid(chatJid))
@@ -393,7 +429,7 @@ class WhatsAppBackendClient(
             if (audioFile != null && audioFile.exists() && audioFile.length() > 0L) {
                 put("audioBase64", Base64.encodeToString(audioFile.readBytes(), Base64.NO_WRAP))
                 put("audioMimeType", "audio/ogg; codecs=opus")
-                put("audioSeconds", audioSeconds.coerceIn(1, 60))
+                put("audioSeconds", audioSeconds.coerceIn(1, 120))
                 put("emoji", emoji.ifBlank { "🔊" })
             }
         }
@@ -514,6 +550,7 @@ class WhatsAppBackendClient(
             put("stickerMaxFps", s.stickerMaxFps)
             put("stickerWebpQuality", s.stickerWebpQuality)
             put("stickerIncludeAudioOpus", s.stickerIncludeAudioOpus)
+            put("companionProfile", s.companionProfile)
         })
     }
 

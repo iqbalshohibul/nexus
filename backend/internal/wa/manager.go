@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -52,32 +54,35 @@ type BotConfig struct {
 	StickerMaxFps           int    `json:"stickerMaxFps"`
 	StickerWebpQuality      int    `json:"stickerWebpQuality"`
 	StickerIncludeAudioOpus bool   `json:"stickerIncludeAudioOpus"`
+	CompanionProfile        string `json:"companionProfile"`
 }
 
 func DefaultBotConfig() BotConfig {
 	return BotConfig{
-		BotEnabled:            true,
-		Prefix:                ".",
-		AllowSelfChatCommands: true,
-		AntiDeleteEnabled:     true,
-		AntiDeletePrivate:     true,
-		AntiDeleteGroup:       true,
-		AntiDeleteSaveMedia:   true,
-		ViewOnceEnabled:       true,
-		AutoPeekViewOnce:      true,
-		ViewOnceNotify:        true,
-		ViewOnceSaveMedia:     true,
-		ViewOnceMaxSizeMb:     20,
-		StickerEnabled:        true,
-		AutoSticker:           false,
-		DownloaderEnabled:     true,
-		GroupEnabled:          true,
-		AiEnabled:             true,
-		StickerMaxDurationSec: 8,
-		StickerTargetKb:       850,
-		StickerMaxKb:          1000,
-		StickerMaxFps:         12,
-		StickerWebpQuality:    72,
+		BotEnabled:              true,
+		Prefix:                  ".",
+		AllowSelfChatCommands:   true,
+		AntiDeleteEnabled:       true,
+		AntiDeletePrivate:       true,
+		AntiDeleteGroup:         true,
+		AntiDeleteSaveMedia:     true,
+		ViewOnceEnabled:         true,
+		AutoPeekViewOnce:        true,
+		ViewOnceNotify:          true,
+		ViewOnceSaveMedia:       true,
+		ViewOnceMaxSizeMb:       20,
+		StickerEnabled:          true,
+		AutoSticker:             false,
+		DownloaderEnabled:       true,
+		GroupEnabled:            true,
+		AiEnabled:               true,
+		StickerMaxDurationSec:   120,
+		StickerTargetKb:         850,
+		StickerMaxKb:            1000,
+		StickerMaxFps:           15,
+		StickerWebpQuality:      72,
+		StickerIncludeAudioOpus: true,
+		CompanionProfile:        "CHROME",
 	}
 }
 
@@ -147,7 +152,7 @@ const (
 	maxCacheAgeHours    = 24
 	maxMediaCacheBytes  = 160 * 1024 * 1024 // 160 MiB soft cap for statuses + chats + stickers
 	maxAntiDeleteSize   = 20 * 1024 * 1024  // 20 MiB cap per cached message/status video
-	maxStickerInputSize = 20 * 1024 * 1024  // 20 MiB cap for sticker source media
+	maxStickerInputSize = 64 * 1024 * 1024  // 64 MiB cap for up to 120s sticker source videos
 )
 
 type Manager struct {
@@ -316,6 +321,16 @@ func (m *Manager) restoreMediaIndexFromDB() {
 	log.Printf("INFO: Restored %d cached media files (%d KB) from persistent SQLite cache.", len(m.mediaCache), m.totalMediaSz/1024)
 }
 
+func applyCompanionProfile(profile string) {
+	if strings.EqualFold(strings.TrimSpace(profile), "ANDROID") {
+		store.DeviceProps.Os = proto.String("Android")
+		store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_ANDROID_PHONE.Enum()
+		return
+	}
+	store.DeviceProps.Os = proto.String("Linux")
+	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
+}
+
 func (m *Manager) UpdateConfig(cfg BotConfig) {
 	m.cfgMu.Lock()
 	defer m.cfgMu.Unlock()
@@ -325,6 +340,12 @@ func (m *Manager) UpdateConfig(cfg BotConfig) {
 	if cfg.ViewOnceMaxSizeMb <= 0 {
 		cfg.ViewOnceMaxSizeMb = 20
 	}
+	if strings.EqualFold(strings.TrimSpace(cfg.CompanionProfile), "ANDROID") {
+		cfg.CompanionProfile = "ANDROID"
+	} else {
+		cfg.CompanionProfile = "CHROME"
+	}
+	applyCompanionProfile(cfg.CompanionProfile)
 	m.config = cfg
 }
 
@@ -382,9 +403,15 @@ func (m *Manager) ConnectOnly() error {
 	return m.client.Connect()
 }
 
-func (m *Manager) RequestPhonePairing(ctx context.Context, phone string) (string, bool, error) {
+func (m *Manager) RequestPhonePairing(ctx context.Context, phone string, companionProfile string) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	profile := strings.ToUpper(strings.TrimSpace(companionProfile))
+	if profile == "" {
+		profile = m.GetConfig().CompanionProfile
+	}
+	applyCompanionProfile(profile)
 
 	if m.client.Store.ID != nil {
 		if !m.client.IsConnected() {
@@ -416,8 +443,15 @@ func (m *Manager) RequestPhonePairing(ctx context.Context, phone string) (string
 		time.Sleep(1500 * time.Millisecond)
 	}
 
-	log.Printf("Requesting PairPhone (digits_len=%d, client=Chrome (Linux))...", len(digits))
-	code, err := m.client.PairPhone(ctx, digits, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+	pairType := whatsmeow.PairClientChrome
+	pairName := "Chrome (Linux)"
+	if profile == "ANDROID" {
+		pairType = whatsmeow.PairClientAndroid
+		pairName = "Android (NEXUS)"
+	}
+
+	log.Printf("Requesting PairPhone (digits_len=%d, profile=%s, client=%s)...", len(digits), profile, pairName)
+	code, err := m.client.PairPhone(ctx, digits, true, pairType, pairName)
 	if err != nil {
 		return "", false, fmt.Errorf("PairPhone failed: %w", err)
 	}
@@ -428,6 +462,26 @@ func (m *Manager) RequestPhonePairing(ctx context.Context, phone string) (string
 		Timestamp:   time.Now().UnixMilli(),
 	})
 	return code, false, nil
+}
+
+func (m *Manager) LogoutSession(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var err error
+	if m.client.Store.ID != nil {
+		err = m.client.Logout(ctx)
+	}
+	if err != nil || m.client.Store.ID != nil {
+		m.client.Disconnect()
+		_ = m.client.Store.Delete(ctx)
+	}
+	m.broadcast(OutgoingEvent{
+		Type:      "disconnected",
+		Status:    "DISCONNECTED",
+		Reason:    "Session reset (logout)",
+		Timestamp: time.Now().UnixMilli(),
+	})
+	return err
 }
 
 func (m *Manager) Disconnect() {
@@ -497,6 +551,20 @@ func (m *Manager) SendText(ctx context.Context, chatJIDStr, text, quotedID strin
 	return err
 }
 
+func extractWebpDimensions(webpData []byte) (uint32, uint32) {
+	if len(webpData) >= 30 &&
+		string(webpData[0:4]) == "RIFF" &&
+		string(webpData[8:12]) == "WEBP" &&
+		string(webpData[12:16]) == "VP8X" {
+		w := 1 + (uint32(webpData[24]) | (uint32(webpData[25]) << 8) | (uint32(webpData[26]) << 16))
+		h := 1 + (uint32(webpData[27]) | (uint32(webpData[28]) << 8) | (uint32(webpData[29]) << 16))
+		if w >= 64 && w <= 2048 && h >= 64 && h <= 2048 {
+			return w, h
+		}
+	}
+	return 512, 512
+}
+
 func (m *Manager) SendSticker(ctx context.Context, chatJIDStr string, webpData []byte, isAnimated bool, quotedID string) error {
 	if len(webpData) == 0 {
 		return fmt.Errorf("data sticker WebP kosong")
@@ -509,6 +577,7 @@ func (m *Manager) SendSticker(ctx context.Context, chatJIDStr string, webpData [
 	if err != nil {
 		return fmt.Errorf("upload sticker gagal: %w", err)
 	}
+	w, h := extractWebpDimensions(webpData)
 	var ctxInfo *waE2E.ContextInfo
 	if quotedID != "" {
 		ctxInfo = &waE2E.ContextInfo{
@@ -524,8 +593,8 @@ func (m *Manager) SendSticker(ctx context.Context, chatJIDStr string, webpData [
 			FileEncSHA256: uploadResp.FileEncSHA256,
 			FileSHA256:    uploadResp.FileSHA256,
 			FileLength:    proto.Uint64(uploadResp.FileLength),
-			Width:         proto.Uint32(512),
-			Height:        proto.Uint32(512),
+			Width:         proto.Uint32(w),
+			Height:        proto.Uint32(h),
 			IsAnimated:    proto.Bool(isAnimated),
 			ContextInfo:   ctxInfo,
 		},
@@ -566,6 +635,7 @@ func (m *Manager) SendSoundSticker(
 		return fmt.Errorf("upload audio ogg gagal: %w", err)
 	}
 
+	w, h := extractWebpDimensions(webpData)
 	var ctxInfo *waE2E.ContextInfo
 	if quotedID != "" {
 		ctxInfo = &waE2E.ContextInfo{
@@ -581,8 +651,8 @@ func (m *Manager) SendSoundSticker(
 		FileEncSHA256: stkUp.FileEncSHA256,
 		FileSHA256:    stkUp.FileSHA256,
 		FileLength:    proto.Uint64(stkUp.FileLength),
-		Width:         proto.Uint32(512),
-		Height:        proto.Uint32(512),
+		Width:         proto.Uint32(w),
+		Height:        proto.Uint32(h),
 		IsAnimated:    proto.Bool(isAnimated),
 		ContextInfo:   ctxInfo,
 	}
@@ -1314,6 +1384,16 @@ func (m *Manager) resolvePendingVO(id string) {
 	m.pendingVOMu.Unlock()
 }
 
+func (m *Manager) hasPendingVO(id string) bool {
+	if id == "" {
+		return false
+	}
+	m.pendingVOMu.Lock()
+	exists := m.pendingVO[id]
+	m.pendingVOMu.Unlock()
+	return exists
+}
+
 func (m *Manager) consumePendingVO(id string) bool {
 	if id == "" {
 		return false
@@ -1366,10 +1446,14 @@ func (m *Manager) handleUndecryptableMessage(v *events.UndecryptableMessage) {
 		}
 	}
 
-	// Wait briefly to see if primary phone fulfills PDO resend into dispatchMessageEvent
-	time.Sleep(4500 * time.Millisecond)
+	// Poll up to 8s to catch primary phone PDO resend promptly into dispatchMessageEvent
+	for i := 0; i < 16; i++ {
+		time.Sleep(500 * time.Millisecond)
+		if !m.hasPendingVO(v.Info.ID) {
+			return
+		}
+	}
 	if !m.consumePendingVO(v.Info.ID) {
-		// Already resolved by *events.Message from PDO resend
 		return
 	}
 
@@ -1385,7 +1469,7 @@ func (m *Manager) handleUndecryptableMessage(v *events.UndecryptableMessage) {
 
 	target := m.resolveViewOnceDest(cfg, v.Info.Chat)
 	forwardedAlert := false
-	reason := "Server WhatsApp mengirim stanza <unavailable type='view_once'/> ke perangkat tertaut dan HP utama menolak PDO resend (pembatasan privasi ViewOnce WA MD). Reply pesan ViewOnce tsb dengan .peek di WA atau buka dari WA utama."
+	reason := "Server WhatsApp mengirim <unavailable type='view_once'/> pada sesi Chrome Web. Buka Koneksi WA -> pilih profil Android (ViewOnce) -> Reset Sesi -> pairing ulang agar HP utama meneruskan kunci ViewOnce."
 
 	if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)

@@ -396,8 +396,7 @@ class CommandRouter(
             outAudio = outAudioFile
 
             val sendNativeSoundSticker =
-                result.isAnimated &&
-                    outAudioFile != null &&
+                outAudioFile != null &&
                     requestedMode != "MUTE" &&
                     requestedMode != "SPLIT" &&
                     (result.audioMimeType?.contains("ogg", ignoreCase = true) == true)
@@ -411,7 +410,7 @@ class CommandRouter(
                         isAnimated = result.isAnimated,
                         quotedId = event.messageId,
                         audioFile = outAudioFile,
-                        audioSeconds = result.audioDurationSec.coerceIn(1, 60),
+                        audioSeconds = result.audioDurationSec.coerceIn(1, 120),
                         emoji = result.emoji
                     )
                 } else {
@@ -461,9 +460,10 @@ class CommandRouter(
                 outMp4 = File(result.mp4Path)
             }
 
+            val combinedKb = (result.webpSizeBytes + if (requestedMode != "MUTE") result.audioSizeBytes else 0L) / 1024
             val sizeInfo = if (sentStickerOk) "${result.webpSizeBytes / 1024}KB WebP" else "MP4"
-            val audioInfo = if (result.audioPath != null && requestedMode != "MUTE") " + audio (${result.audioSizeBytes / 1024}KB)" else ""
-            repo.log("INFO", "StickerEngine", "Stiker .$cmd dikirim ($sizeInfo$audioInfo, ${result.frameCount}f @ ${result.appliedFps}fps).")
+            val audioInfo = if (result.audioPath != null && requestedMode != "MUTE") " + OGG ${result.audioSizeBytes / 1024}KB (total ${combinedKb}KB)" else ""
+            repo.log("INFO", "StickerEngine", "Stiker .$cmd dikirim ($sizeInfo$audioInfo, ${result.frameCount}f @ ${result.appliedFps}fps, ${result.durationMs / 1000}s).")
             return true to "Sticker dikirim ($sizeInfo$audioInfo)."
         } finally {
             inputFile.delete()

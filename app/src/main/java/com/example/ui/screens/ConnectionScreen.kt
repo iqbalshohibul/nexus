@@ -222,6 +222,31 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
                         )
                     }
                 }
+                Spacer(Modifier.height(10.dp))
+                Text("Profil Companion WhatsApp", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = settings.companionProfile != "ANDROID",
+                        onClick = { viewModel.setCompanionProfile("CHROME") },
+                        label = { Text("Chrome Web (Stabil)") },
+                        leadingIcon = { Icon(Icons.Outlined.LaptopChromebook, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.weight(1f).testTag("profile_chrome_chip")
+                    )
+                    FilterChip(
+                        selected = settings.companionProfile == "ANDROID",
+                        onClick = { viewModel.setCompanionProfile("ANDROID") },
+                        label = { Text("Android (ViewOnce)") },
+                        leadingIcon = { Icon(Icons.Outlined.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.weight(1f).testTag("profile_android_chip")
+                    )
+                }
+                Text(
+                    "Jika ViewOnce terbaca <unavailable type='view_once'/>, pilih Android (ViewOnce), tekan Reset Sesi, lalu pairing ulang.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             }
         }
 
@@ -338,6 +363,16 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
                         Spacer(Modifier.width(6.dp))
                         Text("Disconnect")
                     }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { viewModel.logoutSession() },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("connection_logout_button")
+                ) {
+                    Icon(Icons.Outlined.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Reset Sesi & Ganti Perangkat Tertaut")
                 }
             }
         }

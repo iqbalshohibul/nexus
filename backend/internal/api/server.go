@@ -40,6 +40,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/pair", s.withAuth(s.handlePair))
 	mux.HandleFunc("POST /api/v1/reconnect", s.withAuth(s.handleReconnect))
 	mux.HandleFunc("POST /api/v1/disconnect", s.withAuth(s.handleDisconnect))
+	mux.HandleFunc("POST /api/v1/logout", s.withAuth(s.handleLogout))
 	mux.HandleFunc("POST /api/v1/react", s.withAuth(s.handleReact))
 	mux.HandleFunc("POST /api/v1/send/text", s.withAuth(s.handleSendText))
 	mux.HandleFunc("POST /api/v1/send/sticker", s.withAuth(s.handleSendSticker))
@@ -82,13 +83,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Phone string `json:"phone"`
+		Phone            string `json:"phone"`
+		CompanionProfile string `json:"companionProfile"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
 		return
 	}
-	code, already, err := s.wa.RequestPhonePairing(r.Context(), body.Phone)
+	code, already, err := s.wa.RequestPhonePairing(r.Context(), body.Phone, body.CompanionProfile)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -115,6 +117,15 @@ func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	s.wa.Disconnect()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	err := s.wa.LogoutSession(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warning": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

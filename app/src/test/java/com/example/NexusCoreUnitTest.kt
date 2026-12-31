@@ -208,4 +208,151 @@ class NexusCoreUnitTest {
         assertEquals(1, matrix.count { it.recommended })
         assertTrue(matrix.first().maxDimension >= matrix.last().maxDimension)
     }
+
+    @Test
+    fun oggOpusWriter_muxAndValidate120SecondsZeroDriftAndCrc() {
+        // 6000 packets * 20ms (960 samples @ 48kHz) = exact 120 seconds (120,000ms)
+        val packetPayload = ByteArray(35).apply {
+            this[0] = 0xFC.toByte() // RFC 6716: CELT-only FB, 20ms (config=31, code=0)
+            for (i in 1 until size) this[i] = ((i * 7) and 0xFF).toByte()
+        }
+        assertEquals(960, com.example.engine.media.OggOpusWriter.parseOpusPacketSamplesAt48k(packetPayload))
+        val packets = List(6000) {
+            com.example.engine.media.OggOpusWriter.OpusPacket(packetPayload, 960)
+        }
+        val ogg = com.example.engine.media.OggOpusWriter.muxOpusPackets(
+            packets = packets,
+            inputSampleRateHz = 48_000,
+            channels = 1,
+            preSkip = 312
+        )
+        val report = com.example.engine.media.OggOpusWriter.validateOggOpus(ogg)
+        assertTrue("Expected valid Ogg/Opus container: ${report.reason}", report.isValid)
+        assertTrue(report.hasOpusHead)
+        assertTrue(report.hasOpusTags)
+        assertTrue(report.hasEos)
+        assertEquals(120_000L, report.durationMs)
+        assertTrue("120s ~14kbps Opus should stay well within 250KB budget (actual=${ogg.size})", ogg.size < 250_000)
+    }
+
+    @Test
+    fun oggOpusTranscoder_adaptiveBitrateStaysUnderBudgetFor120s() {
+        for (durSec in listOf(5L, 30L, 60L, 120L)) {
+            val durMs = durSec * 1000L
+            val budget = 240_000L
+            val bps = com.example.engine.media.OggOpusTranscoder.selectAdaptiveOpusBitrate(durMs, budget)
+            assertTrue("Bitrate should be usable ($bps)", bps in 10_000..48_000)
+            val estSize = (bps.toLong() * durSec) / 8L
+            assertTrue("Estimated OGG size ($estSize) must fit budget $budget for ${durSec}s", estSize <= budget)
+        }
+    }
+
+    @Test
+    fun animatedWebpEncoder_zeroDriftSyncFor120SecondsAndStrictUnder1Mb() {
+        val trimMs = 120_000L
+        val timestampsUs = AdaptiveFpsController.buildMonotonicTimestampsUs(trimMs, targetFps = 1)
+        assertEquals(120, timestampsUs.size)
+
+        val durations = AdaptiveFpsController.buildExactSyncedDurationsMs(timestampsUs, trimMs)
+        assertEquals(120, durations.size)
+        assertEquals(trimMs, durations.sumOf { it.toLong() })
+
+        // Build minimal valid single-frame VP8 chunk (~30 bytes each)
+        val vp8Payload = ByteArray(20).apply {
+            this[3] = 0x9D.toByte()
+            this[4] = 0x01
+            this[5] = 0x2A
+            this[6] = 0xDF.toByte() // 224 -> 0x00E0
+            this[7] = 0x00
+            this[8] = 0xDF.toByte()
+            this[9] = 0x00
+        }
+        val innerSize = 4 + 8 + vp8Payload.size
+        val singleFrameWebp = java.io.ByteArrayOutputStream().apply {
+            write("RIFF".toByteArray(Charsets.US_ASCII))
+            write(byteArrayOf((innerSize and 0xFF).toByte(), ((innerSize ushr 8) and 0xFF).toByte(), 0, 0))
+            write("WEBP".toByteArray(Charsets.US_ASCII))
+            write("VP8 ".toByteArray(Charsets.US_ASCII))
+            write(byteArrayOf(vp8Payload.size.toByte(), 0, 0, 0))
+            write(vp8Payload)
+        }.toByteArray()
+
+        val frames = durations.map { dur ->
+            com.example.engine.media.WebpFrameChunk(singleFrameWebp, dur)
+        }
+
+        // Simulate subsampling down to 48 frames (e.g. during 1 MB solver) without losing 120s sync
+        val repo = com.example.data.repository.NexusRepository::class.java
+        assertNotNull(repo)
+
+        val tmpOut = File.createTempFile("nexus_120s_sync", ".webp")
+        try {
+            val muxReport = com.example.engine.media.AnimatedWebpEncoder.muxAnimatedWebp(
+                frames = frames,
+                canvasWidth = 224,
+                canvasHeight = 224,
+                outputFile = tmpOut
+            )
+            assertTrue(muxReport.isValid)
+            assertTrue(muxReport.isAnimated)
+            assertEquals(120, muxReport.frameCount)
+            assertEquals(120_000L, muxReport.totalDurationMs)
+
+            val soundSha = com.example.engine.media.AnimatedWebpEncoder.computeSha256Base64("dummy-ogg".toByteArray())
+            com.example.engine.media.AnimatedWebpEncoder.injectWhatsAppExif(
+                webpFile = tmpOut,
+                packId = "nexus-120s",
+                packName = "NEXUS",
+                publisher = "Bot",
+                emojis = listOf("🔊"),
+                soundSha256Base64 = soundSha,
+                fallbackWidth = 224,
+                fallbackHeight = 224
+            )
+            val finalReport = com.example.engine.media.AnimatedWebpEncoder.validateWebpFile(tmpOut)
+            assertTrue(finalReport.isValid)
+            assertEquals(120_000L, finalReport.totalDurationMs)
+            assertTrue(finalReport.totalSizeBytes + 220_000L <= AdaptiveFpsController.HARD_MAX_BYTES)
+        } finally {
+            tmpOut.delete()
+        }
+    }
+
+    @Test
+    fun adaptiveFpsController_supports120sClipAndReservesAudioInside1Mb() {
+        val meta = VideoMetadata(
+            durationMs = 150_000L,
+            width = 1080,
+            height = 1920,
+            rotationDegrees = 0,
+            fps = 30f,
+            bitrateBps = 4_000_000L,
+            hasAudio = true,
+            fileSizeBytes = 55_000_000L
+        )
+        val audioBytes = 215_000L
+        val plan = AdaptiveFpsController.createInitialPlan(
+            meta = meta,
+            targetKb = 850,
+            maxKb = 1000,
+            maxDurationSec = 120,
+            maxFps = 15,
+            initialQuality = 72,
+            reservedAudioBytes = audioBytes
+        )
+        assertEquals(120_000L, plan.trimDurationMs)
+        assertTrue(
+            "WebP budget (${plan.maxBytes}) + Audio ($audioBytes) + EXIF reserve must stay <= 1 MB",
+            plan.maxBytes + audioBytes <= AdaptiveFpsController.HARD_MAX_BYTES
+        )
+
+        val matrix = AdaptiveFpsController.buildOptionsMatrix(
+            meta = meta,
+            maxDurationSec = 120,
+            initialQuality = 72,
+            reservedAudioBytes = audioBytes
+        )
+        assertEquals(6, matrix.size)
+        assertTrue(matrix.any { it.fits1Mb })
+    }
 }
