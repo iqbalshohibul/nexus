@@ -12,6 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       NDK_VERSION: "27.2.12479018"
+      GOTOOLCHAIN: "auto"
 
     steps:
       - name: Checkout repository
@@ -23,14 +24,15 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Go 1.24
+      - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
-          cache-dependency-path: backend/go.sum
+          go-version: 'stable'
+          cache: false
 
-      - name: Configure Android SDK & NDK (without deprecated 'tools' package)
+      - name: Configure Android SDK & NDK (no deprecated 'tools' package)
         run: |
+          set -e
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
@@ -38,22 +40,27 @@ jobs:
           if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
             SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           else
-            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort | tail -n 1)"
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
           fi
 
           if [ -z "$SDKMANAGER" ]; then
             echo "ERROR: sdkmanager not found under $SDK_ROOT"
+            ls -la "$SDK_ROOT" || true
             exit 1
           fi
 
           echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platform-tools" "ndk;${NDK_VERSION}"
+          if [ ! -d "$SDK_ROOT/platforms/android-37" ]; then
+            "$SDKMANAGER" "platforms;android-37" || echo "WARN: platforms;android-37 not yet in sdkmanager; Gradle will resolve if available."
+          fi
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Cross-compile Embedded Go Backend (arm64-v8a -> libnexusbackend.so)
         working-directory: backend
         run: |
+          set -e
           CC_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
           if [ ! -x "$CC_BIN" ]; then
             echo "ERROR: NDK clang not found at $CC_BIN"
@@ -61,8 +68,15 @@ jobs:
             exit 1
           fi
 
-          mkdir -p ../app/src/main/jniLibs/arm64-v8a
+          go version
+          go get \
+            go.mau.fi/whatsmeow@latest \
+            github.com/gorilla/websocket@latest \
+            modernc.org/sqlite@latest \
+            google.golang.org/protobuf@latest
           go mod tidy
+
+          mkdir -p ../app/src/main/jniLibs/arm64-v8a
           GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC_BIN" \
             go build -trimpath -ldflags="-s -w" \
             -o ../app/src/main/jniLibs/arm64-v8a/libnexusbackend.so .
@@ -95,6 +109,7 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -e
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
             export KEYSTORE_PATH="$PWD/my-upload-key.jks"
@@ -114,12 +129,18 @@ jobs:
             gradle "$TASK" --stacktrace
           fi
 
-          echo "APK_PATH=$(ls -1 ${APK_DIR}/*.apk | head -n 1)" >> "$GITHUB_ENV"
+          APK_FILE="$(ls -1 ${APK_DIR}/*.apk | head -n 1)"
+          if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
+            echo "ERROR: No APK found under $APK_DIR"
+            exit 1
+          fi
+          echo "APK_PATH=$APK_FILE" >> "$GITHUB_ENV"
 
       - name: Verify libnexusbackend.so is packaged inside APK
         run: |
+          set -e
           echo "Inspecting APK: $APK_PATH"
-          unzip -l "$APK_PATH" | grep "libnexusbackend.so"
+          unzip -l "$APK_PATH" | grep "lib/arm64-v8a/libnexusbackend.so"
           echo "SUCCESS: libnexusbackend.so verified inside standalone APK."
 
       - name: Upload Standalone APK Artifact
