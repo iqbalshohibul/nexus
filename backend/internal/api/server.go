@@ -40,6 +40,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/pair", s.withAuth(s.handlePair))
 	mux.HandleFunc("POST /api/v1/reconnect", s.withAuth(s.handleReconnect))
 	mux.HandleFunc("POST /api/v1/disconnect", s.withAuth(s.handleDisconnect))
+	mux.HandleFunc("POST /api/v1/react", s.withAuth(s.handleReact))
 	mux.HandleFunc("POST /api/v1/send/text", s.withAuth(s.handleSendText))
 	mux.HandleFunc("POST /api/v1/send/sticker", s.withAuth(s.handleSendSticker))
 	mux.HandleFunc("POST /api/v1/send/media", s.withAuth(s.handleSendMedia))
@@ -117,6 +118,30 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleReact(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ChatJID   string `json:"chatJid"`
+		SenderJID string `json:"senderJid"`
+		MessageID string `json:"messageId"`
+		Emoji     string `json:"emoji"`
+		Typing    *bool  `json:"typing"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.ChatJID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "chatJid required"})
+		return
+	}
+	if body.Typing != nil {
+		_ = s.wa.SetTyping(r.Context(), body.ChatJID, *body.Typing)
+	}
+	if strings.TrimSpace(body.MessageID) != "" {
+		if err := s.wa.React(r.Context(), body.ChatJID, body.SenderJID, body.MessageID, body.Emoji); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleSendText(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ChatJID  string `json:"chatJid"`
@@ -169,6 +194,7 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		Caption  string `json:"caption"`
 		FileName string `json:"fileName"`
 		QuotedID string `json:"quotedId"`
+		IsPtt    *bool  `json:"isPtt"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 24<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
@@ -183,7 +209,7 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	if target == "" {
 		target = "self"
 	}
-	if err := s.wa.SendMedia(r.Context(), target, raw, body.MimeType, body.Caption, body.FileName, body.QuotedID); err != nil {
+	if _, err := s.wa.SendMedia(r.Context(), target, raw, body.MimeType, body.Caption, body.FileName, body.QuotedID, body.IsPtt); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}

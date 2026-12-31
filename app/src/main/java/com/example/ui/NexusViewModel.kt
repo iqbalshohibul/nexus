@@ -332,7 +332,7 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun sendStickerToWhatsApp(result: StickerJobResult, targetRaw: String) {
+    fun sendStickerToWhatsApp(result: StickerJobResult, targetRaw: String, includeAudio: Boolean = true) {
         val path = result.webpPath ?: run {
             _banner.value = ActionBanner("File stiker WebP belum tersedia.", isError = true)
             return
@@ -346,13 +346,32 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
                     targetRaw.trim()
                 }
                 val res = backend.sendStickerFile(target, File(path), isAnimated = result.isAnimated)
-                _banner.value = if (res.ok) {
-                    repo.log("INFO", "StickerLab", "Stiker dikirim ke $target (${result.webpSizeBytes / 1024} KB).")
-                    ActionBanner("Stiker berhasil dikirim ke ${if (target == "self") "WA Tertaut" else target}!")
-                } else {
+                if (!res.ok) {
                     repo.log("ERROR", "StickerLab", "Gagal kirim stiker ke $target: ${res.message}")
-                    ActionBanner("Gagal kirim stiker: ${res.message}", isError = true)
+                    _banner.value = ActionBanner("Gagal kirim stiker: ${res.message}", isError = true)
+                    return@launch
                 }
+
+                var audioNote = ""
+                val audioPath = result.audioPath
+                if (includeAudio && !audioPath.isNullOrBlank()) {
+                    val audioFile = File(audioPath)
+                    if (audioFile.exists() && audioFile.length() > 0L) {
+                        val mime = result.audioMimeType ?: if (audioFile.extension == "ogg") "audio/ogg; codecs=opus" else "audio/mp4"
+                        val audRes = backend.sendMediaFile(
+                            chatJid = target,
+                            file = audioFile,
+                            mimeType = mime,
+                            caption = "",
+                            fileName = "sticker_audio.${audioFile.extension}",
+                            isPtt = result.isPtt
+                        )
+                        audioNote = if (audRes.ok) " + Audio (${audioFile.extension.uppercase()})" else " (audio gagal: ${audRes.message})"
+                    }
+                }
+
+                repo.log("INFO", "StickerLab", "Stiker dikirim ke $target (${result.webpSizeBytes / 1024} KB$audioNote).")
+                _banner.value = ActionBanner("Stiker$audioNote berhasil dikirim ke ${if (target == "self") "WA Tertaut" else target}!")
             } finally {
                 _stickerSending.value = false
             }

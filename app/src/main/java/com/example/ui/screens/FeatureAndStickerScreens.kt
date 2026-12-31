@@ -117,6 +117,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
     var ttpText by remember { mutableStateOf("NEXUS BOT") }
     var circleCrop by remember { mutableStateOf(false) }
     var targetContact by remember { mutableStateOf("") }
+    var includeCompanionAudio by remember { mutableStateOf(true) }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) viewModel.processImageUriToSticker(uri, circleCrop = circleCrop)
@@ -242,6 +243,14 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                                 "Ukuran WebP: ${formatBytes(r.webpSizeBytes)} | ${r.frameCount} frame @ ${r.appliedFps} fps | ${r.appliedDimension}px | Q${r.appliedQuality}",
                                 style = MaterialTheme.typography.labelSmall
                             )
+                            if (r.audioPath != null && File(r.audioPath).exists()) {
+                                val audExt = File(r.audioPath).extension.uppercase()
+                                Text(
+                                    "Audio pendamping ($audExt): ${formatBytes(r.audioSizeBytes)} (${if (r.isPtt) "Voice Note Opus" else "Audio M4A"})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
                             if (r.mp4Path != null) {
                                 Text("Output MP4 bersuara: ${formatBytes(r.mp4SizeBytes)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
                             }
@@ -262,8 +271,17 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
+                                if (r.audioPath != null && File(r.audioPath).exists()) {
+                                    SwitchSettingRow(
+                                        title = "Sertakan Audio (Voice Note)",
+                                        description = "Kirim audio .ogg/.m4a tepat di bawah stiker WebP",
+                                        checked = includeCompanionAudio,
+                                        onCheckedChange = { includeCompanionAudio = it },
+                                        testTag = "switch_include_companion_audio"
+                                    )
+                                }
                                 Button(
-                                    onClick = { viewModel.sendStickerToWhatsApp(r, "self") },
+                                    onClick = { viewModel.sendStickerToWhatsApp(r, "self", includeAudio = includeCompanionAudio) },
                                     enabled = !sending,
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("send_sticker_self_button")
                                 ) {
@@ -288,7 +306,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                                         modifier = Modifier.weight(1f).testTag("sticker_target_contact_input")
                                     )
                                     FilledTonalButton(
-                                        onClick = { viewModel.sendStickerToWhatsApp(r, targetContact) },
+                                        onClick = { viewModel.sendStickerToWhatsApp(r, targetContact, includeAudio = includeCompanionAudio) },
                                         enabled = !sending && targetContact.isNotBlank(),
                                         modifier = Modifier.height(54.dp).testTag("send_sticker_contact_button")
                                     ) {
@@ -307,7 +325,22 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                                         Spacer(Modifier.width(6.dp))
                                         Text("Export WebP")
                                     }
-                                    if (r.mp4Path != null && File(r.mp4Path).exists()) {
+                                    if (r.audioPath != null && File(r.audioPath).exists()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                viewModel.shareMediaFile(
+                                                    context,
+                                                    r.audioPath,
+                                                    r.audioMimeType ?: "audio/ogg"
+                                                )
+                                            },
+                                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("share_sticker_audio_button")
+                                        ) {
+                                            Icon(Icons.Outlined.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Share Audio")
+                                        }
+                                    } else if (r.mp4Path != null && File(r.mp4Path).exists()) {
                                         OutlinedButton(
                                             onClick = { viewModel.sendMp4ToWhatsApp(r, targetContact.ifBlank { "self" }) },
                                             enabled = !sending,
@@ -434,8 +467,8 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                 }
                 Spacer(Modifier.height(6.dp))
                 SwitchSettingRow(
-                    title = "Sertakan Audio Opus (MP4 Pendamping)",
-                    description = "Simpan output MP4 bersuara untuk video dengan audio",
+                    title = "Sertakan Audio (.ogg / .m4a Pendamping)",
+                    description = "Output utama tetap WebP animasi; audio diekstrak cepat sebagai Voice Note/Audio pendamping",
                     checked = s.stickerIncludeAudioOpus,
                     onCheckedChange = { viewModel.updateSetting("stickerIncludeAudioOpus", it) }
                 )

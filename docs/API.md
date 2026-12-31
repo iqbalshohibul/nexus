@@ -21,8 +21,9 @@ Authorization: Bearer <AUTH_TOKEN>
 - `POST /api/v1/disconnect` — Memutus koneksi socket secara aman.
 - `POST /api/v1/send/text` — Body `{ "chatJid": "...|self", "text": "...", "quotedId": "..." }`.
 - `POST /api/v1/send/sticker` — Body `{ "chatJid": "...|self", "webpBase64": "...", "isAnimated": false, "quotedId": "..." }`. Mengupload WebP terenkripsi ke CDN WhatsApp dan mengirim `StickerMessage`.
-- `POST /api/v1/send/media` — Body `{ "chatJid": "...|self", "mimeType": "image/jpeg|video/mp4|audio/ogg|...", "base64": "...", "caption": "...", "fileName": "...", "quotedId": "..." }`.
-- `GET /api/v1/media/{id}` — Mengambil file media sementara dari cache backend (`wa_cache`) untuk pemrosesan `.sticker`, `.toimg`, dll. (ID divalidasi hex-only).
+- `POST /api/v1/send/media` — Body `{ "chatJid": "...|self", "mimeType": "image/jpeg|video/mp4|audio/ogg|...", "base64": "...", "caption": "...", "fileName": "...", "quotedId": "...", "isPtt": true }`.
+- `POST /api/v1/react` — Body `{ "chatJid": "...", "senderJid": "...", "messageId": "...", "emoji": "⏳|✅|❌", "typing": true }`. Mengirim reaksi status proses di bawah perintah WA dan indikator *typing*.
+- `GET /api/v1/media/{id}` — Mengambil file media sementara dari cache backend (`wa_cache` + indeks SQLite persisten `nexus_ad_cache.db`, retensi 24 jam / 1500 pesan / soft cap 160 MB) untuk pemrosesan `.sticker`, `.toimg`, dan pemulihan anti-delete jangka panjang.
 - `POST /api/v1/group/action` — Body `{ "action": "kick|add|promote|demote|open|close|setname|setdesc", "groupJid": "...", "targets": [], "value": "" }`.
 - `GET /api/v1/config` — Membaca konfigurasi bot aktif pada backend Go.
 - `POST /api/v1/config` — Sinkronisasi penuh konfigurasi:
@@ -32,4 +33,4 @@ Authorization: Bearer <AUTH_TOKEN>
   - `stickerEnabled`, `autoSticker`, `downloaderEnabled`, `groupEnabled`, `aiEnabled`
   - `stickerMaxDurationSec`, `stickerTargetKb`, `stickerMaxKb`, `stickerMaxFps`, `stickerWebpQuality`, `stickerIncludeAudioOpus`
 - `POST /api/v1/downloader/fetch` — Placeholder status `501` jujur untuk provider eksternal berizin (unduhan URL langsung berjalan native di Android).
-- `WS /api/v1/events` — Stream JSON real-time event (`pair_success`, `connected`, `disconnected`, `pairing`, `message`, `revoke`, `view_once`) lengkap dengan `mediaId`, `mimeType`, `quotedMediaId`, `quotedMessageType`, `alreadyForwarded`, dan `selfJid`.
+- `WS /api/v1/events` — Stream JSON real-time event (`pair_success`, `connected`, `disconnected`, `pairing`, `message`, `revoke`, `view_once`) lengkap dengan `sourceLabel` (`Status WA (Story)` / `Grup (<Nama>)` / `Chat Pribadi`), `isStatus`, `originalTimestamp`, `mediaId`, `mimeType`, `quotedMediaId`, `quotedMessageType`, `alreadyForwarded`, dan `selfJid`.

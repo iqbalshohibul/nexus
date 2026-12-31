@@ -35,14 +35,23 @@ class ViewOnceEngine(
         val targetDisplay = settings.viewOnceTargetJid.ifBlank {
             backend.resolveSelfJid().ifBlank { "WA Tertaut (self)" }
         }
+        val sourceLabel = event.sourceLabel.ifBlank {
+            when {
+                event.isStatus || event.chatJid == "status@broadcast" -> "Status WA (Story)"
+                event.isGroup || event.chatJid.endsWith("@g.us") -> "Grup WhatsApp"
+                else -> "Chat Pribadi"
+            }
+        }
+        val rawSender = event.senderName.ifBlank { "Pengirim" }
+        val labeledSender = if (rawSender.contains(sourceLabel)) rawSender else "$rawSender [$sourceLabel]"
         val note = when {
             event.alreadyForwarded && event.mediaAvailable ->
-                "Media ViewOnce otomatis dikirim ke $targetDisplay."
-            !settings.autoPeekViewOnce -> "Auto-Peek nonaktif; hanya metadata dicatat."
-            !event.mediaAvailable -> "Konten media tidak tersedia dari protokol/pengirim."
-            tooLarge -> "Ukuran melebihi batas ${settings.viewOnceMaxSizeMb} MB."
-            !settings.viewOnceSaveMedia -> "Hanya metadata dicatat (penyimpanan media dinonaktifkan)."
-            else -> "Auto-Peek aktif; media diproses untuk dikirim ke $targetDisplay."
+                "[$sourceLabel] Media ViewOnce otomatis dikirim ke $targetDisplay."
+            !settings.autoPeekViewOnce -> "[$sourceLabel] Auto-Peek nonaktif; hanya metadata dicatat."
+            !event.mediaAvailable -> "[$sourceLabel] Konten media tidak tersedia dari protokol/pengirim."
+            tooLarge -> "[$sourceLabel] Ukuran melebihi batas ${settings.viewOnceMaxSizeMb} MB."
+            !settings.viewOnceSaveMedia -> "[$sourceLabel] Hanya metadata dicatat (penyimpanan media dinonaktifkan)."
+            else -> "[$sourceLabel] Auto-Peek aktif; media diproses untuk dikirim ke $targetDisplay."
         }
 
         val expiresAt = System.currentTimeMillis() + settings.viewOnceRetentionDays * 86_400_000L
@@ -50,7 +59,7 @@ class ViewOnceEngine(
             ViewOnceRecordEntity(
                 messageId = event.messageId,
                 chatJid = event.chatJid,
-                senderName = event.senderName.ifBlank { "Pengirim" },
+                senderName = labeledSender,
                 mediaType = event.messageType.uppercase(),
                 status = status,
                 sizeBytes = event.mediaSizeBytes,
@@ -60,14 +69,14 @@ class ViewOnceEngine(
             )
         )
 
-        repo.log("INFO", "ViewOnce", "Event ${event.messageType} dicatat ($status, target=$targetDisplay).")
+        repo.log("INFO", "ViewOnce", "Event ${event.messageType} dicatat ($status, sumber=$sourceLabel, target=$targetDisplay).")
 
         // Send summary text only if Go backend did not already forward the actual media/summary
         if (!event.alreadyForwarded && settings.autoPeekViewOnce && settings.viewOnceNotify) {
             val target = settings.viewOnceTargetJid.ifBlank { backend.resolveSelfJid().ifBlank { "self" } }
             backend.sendTextMessage(
                 target,
-                "[VIEWONCE]\nPengirim: ${event.senderName}\nTipe: ${event.messageType}\nStatus: $status\n$note"
+                "[VIEWONCE]\nSumber: $sourceLabel\nPengirim: $rawSender\nTipe: ${event.messageType}\nStatus: $status\n$note"
             )
         }
         return note

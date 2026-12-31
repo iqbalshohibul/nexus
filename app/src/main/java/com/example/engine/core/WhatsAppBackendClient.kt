@@ -25,6 +25,7 @@ data class IncomingWaEvent(
     val chatJid: String = "",
     val senderJid: String = "",
     val senderName: String = "",
+    val sourceLabel: String = "",
     val messageType: String = "TEXT",
     val text: String = "",
     val caption: String = "",
@@ -36,6 +37,7 @@ data class IncomingWaEvent(
     val mediaId: String = "",
     val mimeType: String = "",
     val isGroup: Boolean = false,
+    val isStatus: Boolean = false,
     val isViewOnce: Boolean = false,
     val isFromMe: Boolean = false,
     val isFromBotAdmin: Boolean = false,
@@ -48,6 +50,7 @@ data class IncomingWaEvent(
     val jid: String = "",
     val selfJid: String = "",
     val reason: String = "",
+    val originalTimestamp: Long = 0L,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -354,6 +357,21 @@ class WhatsAppBackendClient(
             if (!quotedId.isNullOrBlank()) put("quotedId", quotedId)
         })
 
+    suspend fun reactToMessage(
+        chatJid: String,
+        senderJid: String,
+        messageId: String,
+        emoji: String,
+        typing: Boolean? = null
+    ): BackendResult =
+        postBackendJson("/api/v1/react", JSONObject().apply {
+            put("chatJid", normalizeTargetJid(chatJid))
+            put("senderJid", senderJid)
+            put("messageId", messageId)
+            put("emoji", emoji)
+            if (typing != null) put("typing", typing)
+        })
+
     suspend fun sendStickerFile(
         chatJid: String,
         webpFile: File,
@@ -378,7 +396,8 @@ class WhatsAppBackendClient(
         mimeType: String,
         caption: String = "",
         fileName: String = file.name,
-        quotedId: String? = null
+        quotedId: String? = null,
+        isPtt: Boolean? = null
     ): BackendResult = withContext(Dispatchers.IO) {
         if (!file.exists() || file.length() == 0L) {
             return@withContext BackendResult(false, "File media tidak ditemukan.")
@@ -394,6 +413,7 @@ class WhatsAppBackendClient(
             put("caption", caption)
             put("fileName", fileName)
             if (!quotedId.isNullOrBlank()) put("quotedId", quotedId)
+            if (isPtt != null) put("isPtt", isPtt)
         })
     }
 
@@ -585,6 +605,7 @@ class WhatsAppBackendClient(
                     chatJid = json.optString("chatJid"),
                     senderJid = json.optString("senderJid"),
                     senderName = json.optString("senderName"),
+                    sourceLabel = json.optString("sourceLabel"),
                     messageType = json.optString("messageType", "TEXT"),
                     text = json.optString("text"),
                     caption = json.optString("caption"),
@@ -596,6 +617,7 @@ class WhatsAppBackendClient(
                     mediaId = json.optString("mediaId"),
                     mimeType = json.optString("mimeType"),
                     isGroup = json.optBoolean("isGroup", false),
+                    isStatus = json.optBoolean("isStatus", false),
                     isViewOnce = json.optBoolean("isViewOnce", false),
                     isFromMe = json.optBoolean("isFromMe", false),
                     isFromBotAdmin = json.optBoolean("isFromBotAdmin", false),
@@ -608,6 +630,7 @@ class WhatsAppBackendClient(
                     jid = json.optString("jid"),
                     selfJid = json.optString("selfJid"),
                     reason = json.optString("reason"),
+                    originalTimestamp = json.optLong("originalTimestamp", 0L),
                     timestamp = json.optLong("timestamp", System.currentTimeMillis())
                 )
 

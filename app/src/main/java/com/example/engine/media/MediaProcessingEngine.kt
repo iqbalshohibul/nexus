@@ -364,4 +364,103 @@ class MediaProcessingEngine(private val context: Context) {
             try { muxer.release() } catch (_: Exception) {}
         }
     }
+
+    data class ExtractedAudio(
+        val file: File,
+        val mimeType: String,
+        val sizeBytes: Long,
+        val isPtt: Boolean
+    )
+
+    /**
+     * Fast zero-reencode extraction of the audio track from a video file.
+     * Prefers OGG/Opus (PTT voice note) on API 29+ when source audio is Opus,
+     * otherwise writes WhatsApp-compatible M4A (AAC/MP4).
+     */
+    suspend fun extractAudioTrack(
+        inputFile: File,
+        maxDurationMs: Long
+    ): ExtractedAudio? = withContext(Dispatchers.IO) {
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        var outFile: File? = null
+        try {
+            extractor.setDataSource(inputFile.absolutePath)
+            var audioTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+            var audioMime = ""
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    audioFormat = fmt
+                    audioMime = mime.lowercase()
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || audioFormat == null) return@withContext null
+
+            val useOggOpus = audioMime.contains("opus") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            val (ext, formatCode, outMime, isPtt) = if (useOggOpus) {
+                Quad("ogg", MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG, "audio/ogg; codecs=opus", true)
+            } else {
+                Quad("m4a", MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4, "audio/mp4", false)
+            }
+
+            outFile = createTempFile("stk_aud", ext)
+            muxer = MediaMuxer(outFile.absolutePath, formatCode)
+            extractor.selectTrack(audioTrackIndex)
+            val outTrack = muxer.addTrack(audioFormat)
+            muxer.start()
+            muxerStarted = true
+
+            val buffer = java.nio.ByteBuffer.allocate(512 * 1024)
+            val info = android.media.MediaCodec.BufferInfo()
+            val maxUs = max(500_000L, maxDurationMs * 1000L)
+            var wroteSamples = 0
+
+            while (true) {
+                val sampleTrack = extractor.sampleTrackIndex
+                if (sampleTrack < 0) break
+                val sampleTime = extractor.sampleTime
+                if (sampleTime > maxUs) break
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                info.offset = 0
+                info.size = size
+                info.presentationTimeUs = sampleTime.coerceAtLeast(0L)
+                info.flags = extractor.sampleFlags
+                muxer.writeSampleData(outTrack, buffer, info)
+                wroteSamples++
+                extractor.advance()
+            }
+
+            try { muxer.stop() } catch (_: Exception) {}
+            muxerStarted = false
+
+            if (wroteSamples == 0 || !outFile.exists() || outFile.length() == 0L) {
+                outFile.delete()
+                return@withContext null
+            }
+            ExtractedAudio(
+                file = outFile,
+                mimeType = outMime,
+                sizeBytes = outFile.length(),
+                isPtt = isPtt
+            )
+        } catch (_: Exception) {
+            outFile?.delete()
+            null
+        } finally {
+            try { extractor.release() } catch (_: Exception) {}
+            if (muxerStarted) {
+                try { muxer?.stop() } catch (_: Exception) {}
+            }
+            try { muxer?.release() } catch (_: Exception) {}
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

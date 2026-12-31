@@ -101,7 +101,7 @@ class CommandRouter(
             "[ANTI-DELETE]", "[VIEWONCE]", "[MODERATION]",
             "*NEXUS WHATSAPP BOT*", "Pong! Latensi", "Status WA:",
             "Auto-Sticker", "Uptime bot:", "Bot: ON", "Bot: OFF",
-            "Sticker dikirim", "Gagal membuat stiker"
+            "Sticker dikirim", "Gagal membuat stiker", "Kirim foto/video dengan caption"
         )
         return prefixes.any { text.startsWith(it) }
     }
@@ -140,6 +140,13 @@ class CommandRouter(
             return recordAndReturn(def.name, def.category, false, start, moduleDisabledMsg)
         }
 
+        val isLiveWa = event.chatJid.isNotBlank() && event.chatJid != "local_console" && event.messageId.isNotBlank()
+        val reactSender = if (event.isFromMe) "" else event.senderJid
+
+        if (isLiveWa) {
+            backend.reactToMessage(event.chatJid, reactSender, event.messageId, "⏳", typing = true)
+        }
+
         var mediaAlreadySent = false
         val (ok, reply) = try {
             val res = executeHandler(def.name, args, event, settings)
@@ -152,6 +159,9 @@ class CommandRouter(
 
         if (!mediaAlreadySent && event.chatJid.isNotBlank() && event.chatJid != "local_console") {
             backend.sendTextMessage(event.chatJid, reply, event.messageId)
+        }
+        if (isLiveWa) {
+            backend.reactToMessage(event.chatJid, reactSender, event.messageId, if (ok) "✅" else "❌", typing = false)
         }
         return recordAndReturn(def.name, def.category, ok, start, reply)
     }
@@ -336,6 +346,8 @@ class CommandRouter(
         val inputFile = mediaEngine.createTempFile("wa_in", ext)
         var outWebp: File? = null
         var outPng: File? = null
+        var outAudio: File? = null
+        var outMp4: File? = null
         try {
             val okDownload = backend.downloadCachedMedia(mediaId, inputFile)
             if (!okDownload) {
@@ -363,11 +375,12 @@ class CommandRouter(
                 }
             }
 
+            val requestedMode = args.uppercase().takeIf { it in setOf("AUTO", "MUTE", "AUDIO", "MP4", "SPLIT", "QUALITY") }
+                ?: settings.stickerOutputMode
+
             val result = when {
                 mediaType == "VIDEO" || ext == "mp4" -> {
-                    val mode = args.uppercase().takeIf { it in setOf("AUTO", "MUTE", "AUDIO", "MP4", "SPLIT", "QUALITY") }
-                        ?: settings.stickerOutputMode
-                    stickerEngine.createAnimatedStickerFromVideo(inputFile, mode = mode)
+                    stickerEngine.createAnimatedStickerFromVideo(inputFile, mode = requestedMode)
                 }
                 cmd == "meme" -> {
                     val parts = args.split("|", limit = 2)
@@ -380,41 +393,71 @@ class CommandRouter(
                 else -> stickerEngine.createStaticSticker(inputFile, circleCrop = false, centerCrop = true)
             }
 
-            if (!result.success || result.webpPath == null) {
+            if (!result.success) {
                 return false to "Gagal membuat stiker: ${result.error ?: "Encoding error"}"
             }
 
-            outWebp = File(result.webpPath)
-            val sent = backend.sendStickerFile(
-                chatJid = event.chatJid,
-                webpFile = outWebp,
-                isAnimated = result.isAnimated,
-                quotedId = event.messageId
-            )
-            if (!sent.ok) {
-                return false to "Stiker selesai dibuat, tetapi gagal kirim ke WA: ${sent.message}"
-            }
-
-            // Optional companion MP4 when video has audio and mode demands it
-            if (result.mp4Path != null && File(result.mp4Path).exists() && !alreadySentReply) {
-                val mp4File = File(result.mp4Path)
-                backend.sendMediaFile(
+            var sentStickerOk = false
+            if (result.webpPath != null) {
+                outWebp = File(result.webpPath)
+                val sent = backend.sendStickerFile(
                     chatJid = event.chatJid,
-                    file = mp4File,
-                    mimeType = "video/mp4",
-                    caption = "Audio MP4 pendamping",
-                    fileName = "sticker_audio.mp4",
+                    webpFile = outWebp,
+                    isAnimated = result.isAnimated,
                     quotedId = event.messageId
                 )
-                mp4File.delete()
+                if (!sent.ok) {
+                    return false to "Stiker selesai dibuat, tetapi gagal kirim ke WA: ${sent.message}"
+                }
+                sentStickerOk = true
             }
 
-            repo.log("INFO", "StickerEngine", "Stiker .$cmd dikirim (${result.webpSizeBytes / 1024}KB, animated=${result.isAnimated}).")
-            return true to "Sticker dikirim (${result.webpSizeBytes / 1024} KB)."
+            // Always send extracted companion audio (Voice Note .ogg/.m4a) right under animated WebP sticker
+            if (result.audioPath != null && requestedMode != "MUTE") {
+                val audioFile = File(result.audioPath)
+                outAudio = audioFile
+                if (audioFile.exists() && audioFile.length() > 0L) {
+                    val audioMime = result.audioMimeType ?: if (audioFile.extension == "ogg") "audio/ogg; codecs=opus" else "audio/mp4"
+                    backend.sendMediaFile(
+                        chatJid = event.chatJid,
+                        file = audioFile,
+                        mimeType = audioMime,
+                        caption = "",
+                        fileName = "sticker_audio.${audioFile.extension}",
+                        quotedId = event.messageId,
+                        isPtt = result.isPtt
+                    )
+                }
+            }
+
+            // Send MP4 only when explicitly requested (MP4 / SPLIT mode)
+            if (result.mp4Path != null && requestedMode in setOf("MP4", "SPLIT")) {
+                val mp4File = File(result.mp4Path)
+                outMp4 = mp4File
+                if (mp4File.exists() && mp4File.length() > 0L && !alreadySentReply) {
+                    backend.sendMediaFile(
+                        chatJid = event.chatJid,
+                        file = mp4File,
+                        mimeType = "video/mp4",
+                        caption = "Video MP4 bersuara",
+                        fileName = "sticker_audio.mp4",
+                        quotedId = event.messageId
+                    )
+                }
+            } else if (result.mp4Path != null) {
+                outMp4 = File(result.mp4Path)
+            }
+
+            val sizeInfo = if (sentStickerOk) "${result.webpSizeBytes / 1024}KB WebP" else "MP4"
+            val audioInfo = if (result.audioPath != null && requestedMode != "MUTE") " + audio (${result.audioSizeBytes / 1024}KB)" else ""
+            repo.log("INFO", "StickerEngine", "Stiker .$cmd dikirim ($sizeInfo$audioInfo, ${result.frameCount}f @ ${result.appliedFps}fps).")
+            return true to "Sticker dikirim ($sizeInfo$audioInfo)."
         } finally {
             inputFile.delete()
             outWebp?.delete()
             outPng?.delete()
+            outAudio?.delete()
+            outMp4?.delete()
         }
     }
 

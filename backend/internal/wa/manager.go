@@ -65,7 +65,7 @@ func DefaultBotConfig() BotConfig {
 		AutoPeekViewOnce:      true,
 		ViewOnceNotify:        true,
 		ViewOnceSaveMedia:     true,
-		ViewOnceMaxSizeMb:     15,
+		ViewOnceMaxSizeMb:     20,
 		StickerEnabled:        true,
 		AutoSticker:           false,
 		DownloaderEnabled:     true,
@@ -74,7 +74,7 @@ func DefaultBotConfig() BotConfig {
 		StickerMaxDurationSec: 8,
 		StickerTargetKb:       850,
 		StickerMaxKb:          1000,
-		StickerMaxFps:         15,
+		StickerMaxFps:         12,
 		StickerWebpQuality:    72,
 	}
 }
@@ -85,6 +85,7 @@ type OutgoingEvent struct {
 	ChatJID           string `json:"chatJid,omitempty"`
 	SenderJID         string `json:"senderJid,omitempty"`
 	SenderName        string `json:"senderName,omitempty"`
+	SourceLabel       string `json:"sourceLabel,omitempty"`
 	MessageType       string `json:"messageType,omitempty"`
 	Text              string `json:"text,omitempty"`
 	Caption           string `json:"caption,omitempty"`
@@ -96,6 +97,7 @@ type OutgoingEvent struct {
 	MediaID           string `json:"mediaId,omitempty"`
 	MimeType          string `json:"mimeType,omitempty"`
 	IsGroup           bool   `json:"isGroup,omitempty"`
+	IsStatus          bool   `json:"isStatus,omitempty"`
 	IsViewOnce        bool   `json:"isViewOnce,omitempty"`
 	IsFromMe          bool   `json:"isFromMe,omitempty"`
 	AlreadyForwarded  bool   `json:"alreadyForwarded,omitempty"`
@@ -106,6 +108,7 @@ type OutgoingEvent struct {
 	JID               string `json:"jid,omitempty"`
 	SelfJID           string `json:"selfJid,omitempty"`
 	Reason            string `json:"reason,omitempty"`
+	OriginalTimestamp int64  `json:"originalTimestamp,omitempty"`
 	Timestamp         int64  `json:"timestamp"`
 }
 
@@ -114,11 +117,15 @@ type cachedMessage struct {
 	ChatJID     string
 	SenderJID   string
 	SenderName  string
+	SourceLabel string
 	MessageType string
 	Text        string
 	Caption     string
 	IsGroup     bool
+	IsStatus    bool
+	IsFromMe    bool
 	MediaID     string
+	MediaPath   string
 	MimeType    string
 	FileName    string
 	SizeBytes   int64
@@ -134,15 +141,17 @@ type cachedMedia struct {
 }
 
 const (
-	maxCachedMessages   = 300
-	maxMediaCacheBytes  = 64 * 1024 * 1024 // 64 MiB soft cap on cached media
-	maxAntiDeleteSize   = 12 * 1024 * 1024 // 12 MiB cap per cached regular message
-	maxStickerInputSize = 15 * 1024 * 1024 // 15 MiB cap for sticker source media
+	maxCachedMessages   = 1500
+	maxCacheAgeHours    = 24
+	maxMediaCacheBytes  = 160 * 1024 * 1024 // 160 MiB soft cap for statuses + chats + stickers
+	maxAntiDeleteSize   = 20 * 1024 * 1024  // 20 MiB cap per cached message/status video
+	maxStickerInputSize = 20 * 1024 * 1024  // 20 MiB cap for sticker source media
 )
 
 type Manager struct {
 	client    *whatsmeow.Client
 	container *sqlstore.Container
+	cacheDB   *sql.DB
 	mu        sync.RWMutex
 	cfgMu     sync.RWMutex
 	config    BotConfig
@@ -151,10 +160,14 @@ type Manager struct {
 
 	cacheDir     string
 	cacheMu      sync.Mutex
-	msgCache     map[string]cachedMessage
-	msgOrder     []string
 	mediaCache   map[string]cachedMedia
 	totalMediaSz int64
+
+	groupNameMu sync.RWMutex
+	groupNames  map[string]string
+
+	forwardedMu    sync.Mutex
+	forwardedVOIds map[string]time.Time
 }
 
 func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, error) {
@@ -164,7 +177,6 @@ func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, er
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// Single writer connection prevents SQLITE_BUSY under concurrent Android background access.
 	db.SetMaxOpenConns(1)
 
 	container := sqlstore.NewWithDB(db, "sqlite", dbLog)
@@ -185,17 +197,117 @@ func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, er
 	cacheDir := filepath.Join(tempDir, "wa_cache")
 	_ = os.MkdirAll(cacheDir, 0o755)
 
+	// Separate persistent SQLite cache next to nexus_wa.db (keeps 24h anti-delete & self-reply media)
+	cacheDB := openPersistentCacheDB(dbDSN)
+
 	m := &Manager{
-		client:     client,
-		container:  container,
-		config:     DefaultBotConfig(),
-		listeners:  make(map[chan OutgoingEvent]struct{}),
-		cacheDir:   cacheDir,
-		msgCache:   make(map[string]cachedMessage, 64),
-		mediaCache: make(map[string]cachedMedia, 32),
+		client:         client,
+		container:      container,
+		cacheDB:        cacheDB,
+		config:         DefaultBotConfig(),
+		listeners:      make(map[chan OutgoingEvent]struct{}),
+		cacheDir:       cacheDir,
+		mediaCache:     make(map[string]cachedMedia, 64),
+		groupNames:     make(map[string]string, 32),
+		forwardedVOIds: make(map[string]time.Time, 32),
 	}
+	m.restoreMediaIndexFromDB()
 	client.AddEventHandler(m.handleWhatsAppEvent)
 	return m, nil
+}
+
+func openPersistentCacheDB(waDSN string) *sql.DB {
+	baseDir := "."
+	raw := strings.TrimPrefix(waDSN, "file:")
+	if idx := strings.Index(raw, "?"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	if dir := filepath.Dir(raw); dir != "" {
+		baseDir = dir
+	}
+	cachePath := filepath.Join(baseDir, "nexus_ad_cache.db")
+	dsn := "file:" + cachePath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		log.Printf("WARN: open anti-delete cache db failed: %v", err)
+		return nil
+	}
+	db.SetMaxOpenConns(1)
+	schema := `
+	CREATE TABLE IF NOT EXISTS ad_messages (
+		message_id TEXT PRIMARY KEY,
+		chat_jid TEXT,
+		sender_jid TEXT,
+		sender_name TEXT,
+		source_label TEXT,
+		message_type TEXT,
+		text_content TEXT,
+		caption TEXT,
+		is_group INTEGER,
+		is_status INTEGER,
+		is_from_me INTEGER,
+		media_id TEXT,
+		media_path TEXT,
+		mime_type TEXT,
+		file_name TEXT,
+		size_bytes INTEGER,
+		timestamp INTEGER
+	);
+	CREATE INDEX IF NOT EXISTS idx_ad_ts ON ad_messages(timestamp);
+	`
+	if _, err := db.Exec(schema); err != nil {
+		log.Printf("WARN: create anti-delete cache schema failed: %v", err)
+		_ = db.Close()
+		return nil
+	}
+	return db
+}
+
+func (m *Manager) restoreMediaIndexFromDB() {
+	if m.cacheDB == nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxCacheAgeHours * time.Hour).UnixMilli()
+	// Clean expired rows & orphan media files
+	rowsOld, err := m.cacheDB.Query("SELECT media_path FROM ad_messages WHERE timestamp < ? AND media_path != ''", cutoff)
+	if err == nil {
+		for rowsOld.Next() {
+			var p string
+			if err := rowsOld.Scan(&p); err == nil && p != "" {
+				_ = os.Remove(p)
+			}
+		}
+		_ = rowsOld.Close()
+	}
+	_, _ = m.cacheDB.Exec("DELETE FROM ad_messages WHERE timestamp < ?", cutoff)
+
+	rows, err := m.cacheDB.Query("SELECT media_id, media_path, mime_type, file_name, size_bytes, timestamp FROM ad_messages WHERE media_id != '' AND media_path != '' ORDER BY timestamp ASC")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	for rows.Next() {
+		var id, p, mime, fn string
+		var sz, ts int64
+		if err := rows.Scan(&id, &p, &mime, &fn, &sz, &ts); err != nil {
+			continue
+		}
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			m.mediaCache[id] = cachedMedia{
+				Path:     p,
+				MimeType: mime,
+				FileName: fn,
+				Size:     st.Size(),
+				AddedAt:  time.UnixMilli(ts),
+			}
+			m.totalMediaSz += st.Size()
+		}
+	}
+	m.evictOldMediaLocked()
+	log.Printf("INFO: Restored %d cached media files (%d KB) from persistent SQLite cache.", len(m.mediaCache), m.totalMediaSz/1024)
 }
 
 func (m *Manager) UpdateConfig(cfg BotConfig) {
@@ -205,7 +317,7 @@ func (m *Manager) UpdateConfig(cfg BotConfig) {
 		cfg.Prefix = "."
 	}
 	if cfg.ViewOnceMaxSizeMb <= 0 {
-		cfg.ViewOnceMaxSizeMb = 15
+		cfg.ViewOnceMaxSizeMb = 20
 	}
 	m.config = cfg
 }
@@ -264,8 +376,6 @@ func (m *Manager) ConnectOnly() error {
 	return m.client.Connect()
 }
 
-// RequestPhonePairing connects the WhatsApp Multi-Device socket and calls real PairPhone.
-// Phone must be digits only with country code (e.g., "6281234567890"), no '+' prefix.
 func (m *Manager) RequestPhonePairing(ctx context.Context, phone string) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -300,7 +410,6 @@ func (m *Manager) RequestPhonePairing(ctx context.Context, phone string) (string
 		time.Sleep(1500 * time.Millisecond)
 	}
 
-	// WhatsApp strictly validates clientDisplayName as "Browser (OS)" from a whitelist.
 	log.Printf("Requesting PairPhone (digits_len=%d, client=Chrome (Linux))...", len(digits))
 	code, err := m.client.PairPhone(ctx, digits, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
 	if err != nil {
@@ -323,6 +432,41 @@ func (m *Manager) Disconnect() {
 		Reason:    "Manual disconnect",
 		Timestamp: time.Now().UnixMilli(),
 	})
+}
+
+func (m *Manager) React(ctx context.Context, chatJIDStr, senderJIDStr, messageID, emoji string) error {
+	if strings.TrimSpace(messageID) == "" || strings.TrimSpace(chatJIDStr) == "" {
+		return fmt.Errorf("chatJid and messageId required")
+	}
+	chatJID, err := m.resolveTargetJID(chatJIDStr)
+	if err != nil {
+		return err
+	}
+	senderJID := types.EmptyJID
+	if strings.TrimSpace(senderJIDStr) != "" {
+		if parsed, pErr := m.resolveTargetJID(senderJIDStr); pErr == nil {
+			if m.client.Store.ID != nil && parsed.ToNonAD() == m.client.Store.ID.ToNonAD() {
+				senderJID = types.EmptyJID
+			} else {
+				senderJID = parsed
+			}
+		}
+	}
+	msg := m.client.BuildReaction(chatJID, senderJID, types.MessageID(messageID), emoji)
+	_, err = m.client.SendMessage(ctx, chatJID, msg)
+	return err
+}
+
+func (m *Manager) SetTyping(ctx context.Context, chatJIDStr string, composing bool) error {
+	chatJID, err := m.resolveTargetJID(chatJIDStr)
+	if err != nil {
+		return err
+	}
+	state := types.ChatPresencePaused
+	if composing {
+		state = types.ChatPresenceComposing
+	}
+	return m.client.SendChatPresence(ctx, chatJID, state, types.ChatPresenceMediaText)
 }
 
 func (m *Manager) SendText(ctx context.Context, chatJIDStr, text, quotedID string) error {
@@ -384,13 +528,13 @@ func (m *Manager) SendSticker(ctx context.Context, chatJIDStr string, webpData [
 	return err
 }
 
-func (m *Manager) SendMedia(ctx context.Context, chatJIDStr string, data []byte, mimeType, caption, fileName, quotedID string) error {
+func (m *Manager) SendMedia(ctx context.Context, chatJIDStr string, data []byte, mimeType, caption, fileName, quotedID string, pttOverride *bool) (types.MessageID, error) {
 	if len(data) == 0 {
-		return fmt.Errorf("data media kosong")
+		return "", fmt.Errorf("data media kosong")
 	}
 	jid, err := m.resolveTargetJID(chatJIDStr)
 	if err != nil {
-		return err
+		return "", err
 	}
 	lowerMime := strings.ToLower(strings.TrimSpace(mimeType))
 	if lowerMime == "" {
@@ -407,11 +551,12 @@ func (m *Manager) SendMedia(ctx context.Context, chatJIDStr string, data []byte,
 	var msg *waE2E.Message
 	switch {
 	case strings.HasPrefix(lowerMime, "image/webp") && strings.Contains(strings.ToLower(fileName), "sticker"):
-		return m.SendSticker(ctx, jid.String(), data, false, quotedID)
+		err := m.SendSticker(ctx, jid.String(), data, false, quotedID)
+		return "", err
 	case strings.HasPrefix(lowerMime, "image/"):
 		up, err := m.client.Upload(ctx, data, whatsmeow.MediaImage)
 		if err != nil {
-			return fmt.Errorf("upload image gagal: %w", err)
+			return "", fmt.Errorf("upload image gagal: %w", err)
 		}
 		msg = &waE2E.Message{
 			ImageMessage: &waE2E.ImageMessage{
@@ -429,7 +574,7 @@ func (m *Manager) SendMedia(ctx context.Context, chatJIDStr string, data []byte,
 	case strings.HasPrefix(lowerMime, "video/"):
 		up, err := m.client.Upload(ctx, data, whatsmeow.MediaVideo)
 		if err != nil {
-			return fmt.Errorf("upload video gagal: %w", err)
+			return "", fmt.Errorf("upload video gagal: %w", err)
 		}
 		msg = &waE2E.Message{
 			VideoMessage: &waE2E.VideoMessage{
@@ -447,9 +592,12 @@ func (m *Manager) SendMedia(ctx context.Context, chatJIDStr string, data []byte,
 	case strings.HasPrefix(lowerMime, "audio/"):
 		up, err := m.client.Upload(ctx, data, whatsmeow.MediaAudio)
 		if err != nil {
-			return fmt.Errorf("upload audio gagal: %w", err)
+			return "", fmt.Errorf("upload audio gagal: %w", err)
 		}
 		ptt := strings.Contains(lowerMime, "ogg") || strings.Contains(lowerMime, "opus")
+		if pttOverride != nil {
+			ptt = *pttOverride
+		}
 		msg = &waE2E.Message{
 			AudioMessage: &waE2E.AudioMessage{
 				URL:           proto.String(up.URL),
@@ -466,7 +614,7 @@ func (m *Manager) SendMedia(ctx context.Context, chatJIDStr string, data []byte,
 	default:
 		up, err := m.client.Upload(ctx, data, whatsmeow.MediaDocument)
 		if err != nil {
-			return fmt.Errorf("upload document gagal: %w", err)
+			return "", fmt.Errorf("upload document gagal: %w", err)
 		}
 		if fileName == "" {
 			fileName = "media_nexus"
@@ -488,8 +636,8 @@ func (m *Manager) SendMedia(ctx context.Context, chatJIDStr string, data []byte,
 		}
 	}
 
-	_, err = m.client.SendMessage(ctx, jid, msg)
-	return err
+	resp, err := m.client.SendMessage(ctx, jid, msg)
+	return resp.ID, err
 }
 
 func (m *Manager) GetCachedMedia(mediaID string) (path string, mimeType string, fileName string, ok bool) {
@@ -500,6 +648,16 @@ func (m *Manager) GetCachedMedia(mediaID string) (path string, mimeType string, 
 	entry, exists := m.mediaCache[mediaID]
 	m.cacheMu.Unlock()
 	if !exists {
+		// Try SQLite fallback in case map evicted or reopened
+		if m.cacheDB != nil {
+			var p, mime, fn string
+			err := m.cacheDB.QueryRow("SELECT media_path, mime_type, file_name FROM ad_messages WHERE media_id = ? LIMIT 1", mediaID).Scan(&p, &mime, &fn)
+			if err == nil && p != "" {
+				if _, sErr := os.Stat(p); sErr == nil {
+					return p, mime, fn, true
+				}
+			}
+		}
 		return "", "", "", false
 	}
 	if _, err := os.Stat(entry.Path); err != nil {
@@ -574,7 +732,6 @@ func (m *Manager) broadcast(evt OutgoingEvent) {
 		select {
 		case ch <- evt:
 		default:
-			// Drop oldest backpressure safeguard without deadlocking socket reader
 		}
 	}
 }
@@ -595,20 +752,28 @@ func (m *Manager) handleWhatsAppEvent(raw interface{}) {
 }
 
 type extractedMedia struct {
-	msgType      string
-	caption      string
-	mimeType     string
-	fileName     string
-	sizeBytes    int64
-	downloadable whatsmeow.DownloadableMessage
-	ctxInfo      *waE2E.ContextInfo
-	text         string
+	msgType        string
+	caption        string
+	mimeType       string
+	fileName       string
+	sizeBytes      int64
+	downloadable   whatsmeow.DownloadableMessage
+	ctxInfo        *waE2E.ContextInfo
+	text           string
+	mediaViewOnce  bool
+	hasURL         bool
+	hasDirectPath  bool
+	hasMediaKey    bool
 }
 
 func unwrapMessage(root *waE2E.Message) (*waE2E.Message, bool) {
 	cur := root
 	isVO := false
-	for i := 0; i < 6 && cur != nil; i++ {
+	for i := 0; i < 8 && cur != nil; i++ {
+		if dsm := cur.GetDeviceSentMessage(); dsm != nil && dsm.GetMessage() != nil {
+			cur = dsm.GetMessage()
+			continue
+		}
 		if vo := cur.GetViewOnceMessage(); vo != nil && vo.GetMessage() != nil {
 			isVO = true
 			cur = vo.GetMessage()
@@ -662,7 +827,11 @@ func extractMessageDetails(msg *waE2E.Message) extractedMedia {
 		}
 		res.sizeBytes = int64(img.GetFileLength())
 		res.ctxInfo = img.GetContextInfo()
-		if img.GetURL() != "" || img.GetDirectPath() != "" {
+		res.mediaViewOnce = img.GetViewOnce()
+		res.hasURL = img.GetURL() != ""
+		res.hasDirectPath = img.GetDirectPath() != ""
+		res.hasMediaKey = len(img.GetMediaKey()) > 0
+		if res.hasURL || res.hasDirectPath {
 			res.downloadable = img
 		}
 	case msg.GetVideoMessage() != nil:
@@ -675,7 +844,11 @@ func extractMessageDetails(msg *waE2E.Message) extractedMedia {
 		}
 		res.sizeBytes = int64(vid.GetFileLength())
 		res.ctxInfo = vid.GetContextInfo()
-		if vid.GetURL() != "" || vid.GetDirectPath() != "" {
+		res.mediaViewOnce = vid.GetViewOnce()
+		res.hasURL = vid.GetURL() != ""
+		res.hasDirectPath = vid.GetDirectPath() != ""
+		res.hasMediaKey = len(vid.GetMediaKey()) > 0
+		if res.hasURL || res.hasDirectPath {
 			res.downloadable = vid
 		}
 	case msg.GetAudioMessage() != nil:
@@ -687,7 +860,11 @@ func extractMessageDetails(msg *waE2E.Message) extractedMedia {
 		}
 		res.sizeBytes = int64(aud.GetFileLength())
 		res.ctxInfo = aud.GetContextInfo()
-		if aud.GetURL() != "" || aud.GetDirectPath() != "" {
+		res.mediaViewOnce = aud.GetViewOnce()
+		res.hasURL = aud.GetURL() != ""
+		res.hasDirectPath = aud.GetDirectPath() != ""
+		res.hasMediaKey = len(aud.GetMediaKey()) > 0
+		if res.hasURL || res.hasDirectPath {
 			res.downloadable = aud
 		}
 	case msg.GetStickerMessage() != nil:
@@ -699,7 +876,10 @@ func extractMessageDetails(msg *waE2E.Message) extractedMedia {
 		}
 		res.sizeBytes = int64(stk.GetFileLength())
 		res.ctxInfo = stk.GetContextInfo()
-		if stk.GetURL() != "" || stk.GetDirectPath() != "" {
+		res.hasURL = stk.GetURL() != ""
+		res.hasDirectPath = stk.GetDirectPath() != ""
+		res.hasMediaKey = len(stk.GetMediaKey()) > 0
+		if res.hasURL || res.hasDirectPath {
 			res.downloadable = stk
 		}
 	case msg.GetDocumentMessage() != nil:
@@ -713,22 +893,92 @@ func extractMessageDetails(msg *waE2E.Message) extractedMedia {
 		}
 		res.sizeBytes = int64(doc.GetFileLength())
 		res.ctxInfo = doc.GetContextInfo()
-		if doc.GetURL() != "" || doc.GetDirectPath() != "" {
+		res.hasURL = doc.GetURL() != ""
+		res.hasDirectPath = doc.GetDirectPath() != ""
+		res.hasMediaKey = len(doc.GetMediaKey()) > 0
+		if res.hasURL || res.hasDirectPath {
 			res.downloadable = doc
 		}
 	}
 	return res
 }
 
-func (m *Manager) dispatchMessageEvent(v *events.Message) {
-	if v.Message == nil {
+func (m *Manager) resolveSourceLabel(chatJID types.JID, isGroup bool) (label string, isStatus bool) {
+	if chatJID.String() == "status@broadcast" {
+		return "Status WA (Story)", true
+	}
+	if isGroup || chatJID.Server == types.GroupServer {
+		name := m.lookupGroupName(chatJID)
+		if name != "" {
+			return fmt.Sprintf("Grup (%s)", name), false
+		}
+		return "Grup WhatsApp", false
+	}
+	return "Chat Pribadi", false
+}
+
+func (m *Manager) lookupGroupName(groupJID types.JID) string {
+	key := groupJID.String()
+	m.groupNameMu.RLock()
+	if name, ok := m.groupNames[key]; ok {
+		m.groupNameMu.RUnlock()
+		return name
+	}
+	m.groupNameMu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	info, err := m.client.GetGroupInfo(ctx, groupJID)
+	if err != nil || info == nil || strings.TrimSpace(info.Name) == "" {
+		return ""
+	}
+	m.groupNameMu.Lock()
+	m.groupNames[key] = info.Name
+	m.groupNameMu.Unlock()
+	return info.Name
+}
+
+func (m *Manager) markForwardedVO(id types.MessageID) {
+	if id == "" {
 		return
 	}
+	m.forwardedMu.Lock()
+	defer m.forwardedMu.Unlock()
+	m.forwardedVOIds[string(id)] = time.Now()
+	if len(m.forwardedVOIds) > 200 {
+		cutoff := time.Now().Add(-30 * time.Minute)
+		for k, t := range m.forwardedVOIds {
+			if t.Before(cutoff) {
+				delete(m.forwardedVOIds, k)
+			}
+		}
+	}
+}
+
+func (m *Manager) isForwardedVO(id string) bool {
+	m.forwardedMu.Lock()
+	defer m.forwardedMu.Unlock()
+	_, ok := m.forwardedVOIds[id]
+	return ok
+}
+
+func (m *Manager) dispatchMessageEvent(v *events.Message) {
+	if v.Message == nil && v.RawMessage == nil {
+		return
+	}
+	// Skip echo of our own forwarded ViewOnce copies
+	if m.isForwardedVO(v.Info.ID) {
+		return
+	}
+
 	cfg := m.GetConfig()
 	now := v.Info.Timestamp.UnixMilli()
 
 	innerMsg, unwrappedVO := unwrapMessage(v.Message)
-	isViewOnce := v.IsViewOnce || unwrappedVO
+	rawInner, rawUnwrappedVO := unwrapMessage(v.RawMessage)
+	if innerMsg == nil {
+		innerMsg = rawInner
+	}
 
 	// Check ProtocolMessage REVOKE (Anti-Delete)
 	if pm := innerMsg.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
@@ -741,15 +991,80 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 	}
 
 	details := extractMessageDetails(innerMsg)
+	rawDetails := extractMessageDetails(rawInner)
+
+	// If unwrapped Message lacks media but RawMessage has it, prefer RawMessage details
+	if details.downloadable == nil && rawDetails.downloadable != nil {
+		details = rawDetails
+	}
+
+	// Detect ViewOnce across ALL WhatsApp MD formats (wrapper V1/V2/V2Ext, flags, and media ViewOnce bool)
+	isViewOnce := v.IsViewOnce || v.IsViewOnceV2 || v.IsViewOnceV2Extension ||
+		unwrappedVO || rawUnwrappedVO ||
+		details.mediaViewOnce || rawDetails.mediaViewOnce
+
 	senderName := strings.TrimSpace(v.Info.PushName)
 	if senderName == "" {
 		senderName = v.Info.Sender.User
 	}
+	sourceLabel, isStatus := m.resolveSourceLabel(v.Info.Chat, v.Info.IsGroup)
 
-	// Always handle incoming ViewOnce (even if AllowSelfChatCommands is off)
-	if isViewOnce && cfg.ViewOnceEnabled {
-		go m.handleViewOnce(cfg, v, details, senderName, now)
-		return
+	if isViewOnce {
+		log.Printf("ViewOnce DETECTED (id=%s, type=%s, from=%s, source=%s, isFromMe=%v, flags=[vo=%v,v2=%v,v2e=%v,wrap=%v,rawWrap=%v,mediaVO=%v], url=%v, dp=%v, key=%v, len=%d)",
+			v.Info.ID, details.msgType, senderName, sourceLabel, v.Info.IsFromMe,
+			v.IsViewOnce, v.IsViewOnceV2, v.IsViewOnceV2Extension, unwrappedVO, rawUnwrappedVO, details.mediaViewOnce,
+			details.hasURL, details.hasDirectPath, details.hasMediaKey, details.sizeBytes)
+		if cfg.ViewOnceEnabled {
+			go m.handleViewOnce(cfg, v, details, senderName, sourceLabel, isStatus, now)
+			return
+		}
+	}
+
+	// Ignore our own bot reaction / bot formatted echo messages
+	cmdText := strings.TrimSpace(details.text)
+	if cmdText == "" {
+		cmdText = strings.TrimSpace(details.caption)
+	}
+	isCommand := cfg.BotEnabled && strings.HasPrefix(cmdText, cfg.Prefix) && !strings.HasPrefix(cmdText, "[ANTI-DELETE]") && !strings.HasPrefix(cmdText, "[VIEWONCE]")
+
+	// Always cache recent media (including IsFromMe!) so replying .sticker works reliably
+	var mediaID, mediaPath string
+	shouldCacheForSelfReply := v.Info.IsFromMe && details.downloadable != nil && (details.sizeBytes == 0 || details.sizeBytes <= maxStickerInputSize)
+	shouldCacheForAntiDelete := cfg.AntiDeleteEnabled && cfg.AntiDeleteSaveMedia && !v.Info.IsFromMe &&
+		((isStatus) || (v.Info.IsGroup && cfg.AntiDeleteGroup) || (!v.Info.IsGroup && cfg.AntiDeletePrivate)) &&
+		details.downloadable != nil && (details.sizeBytes == 0 || details.sizeBytes <= maxAntiDeleteSize)
+	isCmdWithMedia := isCommand && details.downloadable != nil && (details.sizeBytes == 0 || details.sizeBytes <= maxStickerInputSize)
+
+	if shouldCacheForSelfReply || shouldCacheForAntiDelete || isCmdWithMedia {
+		if id, p, _, err := m.downloadAndCache(details.downloadable, details.mimeType, details.fileName); err == nil {
+			mediaID = id
+			mediaPath = p
+		} else {
+			log.Printf("WARN: cache incoming media failed (id=%s, type=%s, fromMe=%v): %v", v.Info.ID, details.msgType, v.Info.IsFromMe, err)
+		}
+	}
+
+	// Persist message metadata (for 24h anti-delete & self-chat quoted media lookup)
+	if v.Info.ID != "" && (cfg.AntiDeleteEnabled || shouldCacheForSelfReply || mediaID != "") {
+		m.putCachedMessage(cachedMessage{
+			MessageID:   v.Info.ID,
+			ChatJID:     v.Info.Chat.String(),
+			SenderJID:   v.Info.Sender.String(),
+			SenderName:  senderName,
+			SourceLabel: sourceLabel,
+			MessageType: details.msgType,
+			Text:        details.text,
+			Caption:     details.caption,
+			IsGroup:     v.Info.IsGroup,
+			IsStatus:    isStatus,
+			IsFromMe:    v.Info.IsFromMe,
+			MediaID:     mediaID,
+			MediaPath:   mediaPath,
+			MimeType:    details.mimeType,
+			FileName:    details.fileName,
+			SizeBytes:   details.sizeBytes,
+			Timestamp:   now,
+		})
 	}
 
 	// Filter self-chat / own messages when AllowSelfChatCommands is explicitly disabled
@@ -757,78 +1072,70 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		return
 	}
 
-	// Check if this message has a quoted message (for .s / .sticker / .toimg / .peek replies)
-	var quotedID, quotedText, quotedType, quotedMediaID, quotedMime string
-	if details.ctxInfo != nil && details.ctxInfo.GetQuotedMessage() != nil {
-		quotedID = details.ctxInfo.GetStanzaID()
-		qInner, _ := unwrapMessage(details.ctxInfo.GetQuotedMessage())
-		qDetails := extractMessageDetails(qInner)
-		quotedType = qDetails.msgType
-		quotedText = strings.TrimSpace(qDetails.text)
-		if quotedText == "" {
-			quotedText = strings.TrimSpace(qDetails.caption)
-		}
-		quotedMime = qDetails.mimeType
-
-		// Download quoted media if message is a command or sticker/media command
-		cmdText := strings.TrimSpace(details.text)
-		if cmdText == "" {
-			cmdText = strings.TrimSpace(details.caption)
-		}
-		if strings.HasPrefix(cmdText, cfg.Prefix) && qDetails.downloadable != nil && qDetails.sizeBytes <= maxStickerInputSize {
-			if id, _, err := m.downloadAndCache(qDetails.downloadable, qDetails.mimeType, qDetails.fileName); err == nil {
-				quotedMediaID = id
-			} else {
-				log.Printf("WARN: download quoted media failed: %v", err)
+	// Instant hourglass reaction underneath command message while bot processes!
+	if isCommand {
+		go func(chat, sender types.JID, msgID string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			senderStr := sender.String()
+			if v.Info.IsFromMe {
+				senderStr = ""
 			}
-		} else if quotedID != "" {
-			if cm, ok := m.getCachedMessage(quotedID); ok && cm.MediaID != "" {
-				quotedMediaID = cm.MediaID
-				if quotedMime == "" {
-					quotedMime = cm.MimeType
+			_ = m.React(ctx, chat.String(), senderStr, msgID, "⏳")
+			_ = m.SetTyping(ctx, chat.String(), true)
+		}(v.Info.Chat, v.Info.Sender, v.Info.ID)
+	}
+
+	// Extract quoted message media (for replying .sticker / .stiker / .toimg)
+	var quotedID, quotedText, quotedType, quotedMediaID, quotedMime string
+	if details.ctxInfo != nil {
+		quotedID = details.ctxInfo.GetStanzaID()
+		if details.ctxInfo.GetQuotedMessage() != nil {
+			qInner, _ := unwrapMessage(details.ctxInfo.GetQuotedMessage())
+			qDetails := extractMessageDetails(qInner)
+			quotedType = qDetails.msgType
+			quotedText = strings.TrimSpace(qDetails.text)
+			if quotedText == "" {
+				quotedText = strings.TrimSpace(qDetails.caption)
+			}
+			quotedMime = qDetails.mimeType
+
+			// 1) Try downloading directly from quoted protobuf (even if FileLength == 0)
+			if isCommand && qDetails.downloadable != nil && (qDetails.sizeBytes == 0 || qDetails.sizeBytes <= maxStickerInputSize) {
+				if id, _, _, err := m.downloadAndCache(qDetails.downloadable, qDetails.mimeType, qDetails.fileName); err == nil {
+					quotedMediaID = id
+					log.Printf("INFO: Quoted media downloaded directly (%s, mediaId=%s)", qDetails.msgType, id)
+				} else {
+					log.Printf("WARN: direct quoted media download failed (stanza=%s): %v", quotedID, err)
 				}
 			}
 		}
-	}
 
-	// Download attached media if needed for:
-	// (a) Anti-Delete recovery cache (incoming non-self messages)
-	// (b) Command with media caption (.s / .sticker / .circle / .scrop / .meme)
-	var mediaID string
-	cmdText := strings.TrimSpace(details.text)
-	if cmdText == "" {
-		cmdText = strings.TrimSpace(details.caption)
-	}
-	isCmdWithMedia := strings.HasPrefix(cmdText, cfg.Prefix) && details.downloadable != nil
-	shouldCacheAntiDelete := cfg.AntiDeleteEnabled && cfg.AntiDeleteSaveMedia && !v.Info.IsFromMe &&
-		((v.Info.IsGroup && cfg.AntiDeleteGroup) || (!v.Info.IsGroup && cfg.AntiDeletePrivate)) &&
-		details.downloadable != nil && details.sizeBytes > 0 && details.sizeBytes <= maxAntiDeleteSize
-
-	if (isCmdWithMedia && details.sizeBytes <= maxStickerInputSize) || shouldCacheAntiDelete {
-		if id, _, err := m.downloadAndCache(details.downloadable, details.mimeType, details.fileName); err == nil {
-			mediaID = id
-		} else {
-			log.Printf("WARN: cache incoming media failed (%s): %v", details.msgType, err)
+		// 2) Fallback: lookup in persistent SQLite cache (fixes self-chat where WA strips URL/DirectPath!)
+		if quotedMediaID == "" && quotedID != "" {
+			if cm, ok := m.getCachedMessage(quotedID); ok {
+				if cm.MediaID != "" {
+					if _, _, _, exists := m.GetCachedMedia(cm.MediaID); exists {
+						quotedMediaID = cm.MediaID
+						if quotedType == "" || quotedType == "TEXT" {
+							quotedType = cm.MessageType
+						}
+						if quotedMime == "" {
+							quotedMime = cm.MimeType
+						}
+						log.Printf("INFO: Quoted media resolved from cache (stanza=%s, type=%s, mediaId=%s)", quotedID, quotedType, quotedMediaID)
+					}
+				}
+				if quotedText == "" {
+					quotedText = strings.TrimSpace(cm.Text)
+					if quotedText == "" {
+						quotedText = strings.TrimSpace(cm.Caption)
+					}
+				}
+			} else if isCommand {
+				log.Printf("WARN: quoted stanza %s not found in cache for command %s", quotedID, cmdText)
+			}
 		}
-	}
-
-	// Record incoming non-self message in memory cache for reliable Anti-Delete recovery
-	if !v.Info.IsFromMe && v.Info.ID != "" && cfg.AntiDeleteEnabled {
-		m.putCachedMessage(cachedMessage{
-			MessageID:   v.Info.ID,
-			ChatJID:     v.Info.Chat.String(),
-			SenderJID:   v.Info.Sender.String(),
-			SenderName:  senderName,
-			MessageType: details.msgType,
-			Text:        details.text,
-			Caption:     details.caption,
-			IsGroup:     v.Info.IsGroup,
-			MediaID:     mediaID,
-			MimeType:    details.mimeType,
-			FileName:    details.fileName,
-			SizeBytes:   details.sizeBytes,
-			Timestamp:   now,
-		})
 	}
 
 	m.broadcast(OutgoingEvent{
@@ -837,6 +1144,7 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		ChatJID:           v.Info.Chat.String(),
 		SenderJID:         v.Info.Sender.String(),
 		SenderName:        senderName,
+		SourceLabel:       sourceLabel,
 		MessageType:       details.msgType,
 		Text:              details.text,
 		Caption:           details.caption,
@@ -848,6 +1156,7 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		MediaID:           mediaID,
 		MimeType:          details.mimeType,
 		IsGroup:           v.Info.IsGroup,
+		IsStatus:          isStatus,
 		IsViewOnce:        false,
 		IsFromMe:          v.Info.IsFromMe,
 		MediaSizeBytes:    details.sizeBytes,
@@ -857,51 +1166,60 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 	})
 }
 
-func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extractedMedia, senderName string, now int64) {
+func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extractedMedia, senderName, sourceLabel string, isStatus bool, now int64) {
 	maxBytes := int64(cfg.ViewOnceMaxSizeMb) * 1024 * 1024
 	if maxBytes <= 0 {
-		maxBytes = 15 * 1024 * 1024
+		maxBytes = 20 * 1024 * 1024
 	}
 
 	var mediaID string
-	var mediaSize = details.sizeBytes
+	mediaSize := details.sizeBytes
 	mediaAvail := details.downloadable != nil
 	forwarded := false
+	target := strings.TrimSpace(cfg.ViewOnceTargetJid)
+	if target == "" {
+		target = "self"
+	}
 
-	// Download & automatically forward actual ViewOnce media to linked device self-chat (or configured target JID)
-	if cfg.AutoPeekViewOnce && cfg.ViewOnceSaveMedia && details.downloadable != nil && (details.sizeBytes == 0 || details.sizeBytes <= maxBytes) {
-		id, data, err := m.downloadAndCache(details.downloadable, details.mimeType, details.fileName)
+	// Download & auto-forward actual ViewOnce media to linked device WhatsApp number
+	if cfg.AutoPeekViewOnce && details.downloadable != nil && (details.sizeBytes == 0 || details.sizeBytes <= maxBytes) {
+		id, _, data, err := m.downloadAndCache(details.downloadable, details.mimeType, details.fileName)
 		if err != nil {
-			log.Printf("ERROR: ViewOnce download failed (%s): %v", v.Info.ID, err)
+			log.Printf("ERROR: ViewOnce download failed (id=%s, type=%s, err=%v)", v.Info.ID, details.msgType, err)
+			if cfg.ViewOnceNotify {
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				_ = m.SendText(ctx, target, fmt.Sprintf("[VIEWONCE]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nStatus: Gagal mengunduh media (%v)", sourceLabel, senderName, v.Info.Sender.User, details.msgType, err), "")
+				cancel()
+				forwarded = true
+			}
 		} else {
 			mediaID = id
 			mediaSize = int64(len(data))
 			mediaAvail = true
 
-			target := strings.TrimSpace(cfg.ViewOnceTargetJid)
-			if target == "" {
-				target = "self"
-			}
-			caption := fmt.Sprintf("[VIEWONCE]\nDari: %s (%s)\nTipe: %s", senderName, v.Info.Sender.User, details.msgType)
+			tsStr := time.UnixMilli(now).Local().Format("02 Jan 15:04")
+			caption := fmt.Sprintf("[VIEWONCE]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nWaktu: %s", sourceLabel, senderName, v.Info.Sender.User, details.msgType, tsStr)
 			if strings.TrimSpace(details.caption) != "" {
 				caption += "\nCaption: " + strings.TrimSpace(details.caption)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-			if sendErr := m.SendMedia(ctx, target, data, details.mimeType, caption, details.fileName, ""); sendErr != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			sentID, sendErr := m.SendMedia(ctx, target, data, details.mimeType, caption, details.fileName, "", nil)
+			cancel()
+			if sendErr != nil {
 				log.Printf("ERROR: ViewOnce auto-forward media failed: %v", sendErr)
 			} else {
+				m.markForwardedVO(sentID)
 				forwarded = true
-				log.Printf("ViewOnce media (%s, %d bytes) forwarded to %s", details.msgType, len(data), target)
+				log.Printf("ViewOnce media (%s, %d bytes) forwarded to %s (sentID=%s)", details.msgType, len(data), target, sentID)
 			}
-			cancel()
 		}
-	} else if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify && !mediaAvail {
-		target := strings.TrimSpace(cfg.ViewOnceTargetJid)
-		if target == "" {
-			target = "self"
+	} else if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		reason := "Media tidak memiliki URL/DirectPath (terkunci/tidak tersedia di perangkat tertaut)."
+		if details.sizeBytes > maxBytes {
+			reason = fmt.Sprintf("Ukuran melebihi batas %d MB.", cfg.ViewOnceMaxSizeMb)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = m.SendText(ctx, target, fmt.Sprintf("[VIEWONCE]\nDari: %s\nTipe: %s\nStatus: Media tidak dapat diunduh dari pesan.", senderName, details.msgType), "")
+		_ = m.SendText(ctx, target, fmt.Sprintf("[VIEWONCE]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nStatus: %s", sourceLabel, senderName, v.Info.Sender.User, details.msgType, reason), "")
 		cancel()
 		forwarded = true
 	}
@@ -912,12 +1230,14 @@ func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extra
 		ChatJID:          v.Info.Chat.String(),
 		SenderJID:        v.Info.Sender.String(),
 		SenderName:       senderName,
+		SourceLabel:      sourceLabel,
 		MessageType:      details.msgType,
 		Text:             details.text,
 		Caption:          details.caption,
 		MediaID:          mediaID,
 		MimeType:         details.mimeType,
 		IsGroup:          v.Info.IsGroup,
+		IsStatus:         isStatus,
 		IsViewOnce:       true,
 		IsFromMe:         v.Info.IsFromMe,
 		AlreadyForwarded: forwarded,
@@ -932,13 +1252,34 @@ func (m *Manager) handleRevoke(cfg BotConfig, v *events.Message, revokedID strin
 	cm, found := m.getCachedMessage(revokedID)
 	forwarded := false
 
-	// Auto-forward deleted message & cached media to linked device (or configured AntiDeleteTargetJid)
-	if found && (!v.Info.IsFromMe) {
+	sourceLabel := cm.SourceLabel
+	if sourceLabel == "" {
+		sourceLabel, _ = m.resolveSourceLabel(v.Info.Chat, v.Info.IsGroup)
+	}
+	senderName := cm.SenderName
+	if senderName == "" {
+		senderName = strings.TrimSpace(v.Info.PushName)
+	}
+	if senderName == "" {
+		senderName = v.Info.Sender.User
+	}
+	senderPhone := v.Info.Sender.User
+	if cm.SenderJID != "" {
+		if parsed, err := types.ParseJID(cm.SenderJID); err == nil && parsed.User != "" {
+			senderPhone = parsed.User
+		}
+	}
+
+	if found && !cm.IsFromMe {
 		target := strings.TrimSpace(cfg.AntiDeleteTargetJid)
 		if target == "" {
 			target = "self"
 		}
-		summary := fmt.Sprintf("[ANTI-DELETE]\nDari: %s\nTipe: %s", cm.SenderName, cm.MessageType)
+		sentTimeStr := time.UnixMilli(cm.Timestamp).Local().Format("02 Jan 15:04")
+		delTimeStr := time.UnixMilli(now).Local().Format("15:04")
+
+		summary := fmt.Sprintf("[ANTI-DELETE]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nDikirim: %s | Dihapus: %s",
+			sourceLabel, senderName, senderPhone, cm.MessageType, sentTimeStr, delTimeStr)
 		if strings.TrimSpace(cm.Text) != "" {
 			summary += "\nPesan: " + strings.TrimSpace(cm.Text)
 		}
@@ -946,13 +1287,13 @@ func (m *Manager) handleRevoke(cfg BotConfig, v *events.Message, revokedID strin
 			summary += "\nCaption: " + strings.TrimSpace(cm.Caption)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		if cm.MediaID != "" {
 			if p, mime, fn, ok := m.GetCachedMedia(cm.MediaID); ok {
 				if data, err := os.ReadFile(p); err == nil {
-					if err := m.SendMedia(ctx, target, data, mime, summary, fn, ""); err == nil {
+					if _, err := m.SendMedia(ctx, target, data, mime, summary, fn, "", nil); err == nil {
 						forwarded = true
-						log.Printf("Anti-Delete media (%s) recovered & forwarded to %s", cm.MessageType, target)
+						log.Printf("Anti-Delete media (%s, source=%s) recovered & forwarded to %s", cm.MessageType, sourceLabel, target)
 					} else {
 						log.Printf("ERROR: Anti-Delete send media failed: %v", err)
 					}
@@ -970,43 +1311,46 @@ func (m *Manager) handleRevoke(cfg BotConfig, v *events.Message, revokedID strin
 	}
 
 	m.broadcast(OutgoingEvent{
-		Type:             "revoke",
-		MessageID:        revokedID,
-		ChatJID:          v.Info.Chat.String(),
-		SenderJID:        v.Info.Sender.String(),
-		SenderName:       cm.SenderName,
-		MessageType:      cm.MessageType,
-		Text:             cm.Text,
-		Caption:          cm.Caption,
-		MediaID:          cm.MediaID,
-		MimeType:         cm.MimeType,
-		IsGroup:          v.Info.IsGroup,
-		IsFromMe:         v.Info.IsFromMe,
-		AlreadyForwarded: forwarded,
-		MediaSizeBytes:   cm.SizeBytes,
-		MediaAvailable:   cm.MediaID != "",
-		SelfJID:          m.SelfJIDString(),
-		Timestamp:        now,
+		Type:              "revoke",
+		MessageID:         revokedID,
+		ChatJID:           v.Info.Chat.String(),
+		SenderJID:         v.Info.Sender.String(),
+		SenderName:        senderName,
+		SourceLabel:       sourceLabel,
+		MessageType:       cm.MessageType,
+		Text:              cm.Text,
+		Caption:           cm.Caption,
+		MediaID:           cm.MediaID,
+		MimeType:          cm.MimeType,
+		IsGroup:           v.Info.IsGroup || cm.IsGroup,
+		IsStatus:          cm.IsStatus || v.Info.Chat.String() == "status@broadcast",
+		IsFromMe:          v.Info.IsFromMe,
+		AlreadyForwarded:  forwarded,
+		MediaSizeBytes:    cm.SizeBytes,
+		MediaAvailable:    cm.MediaID != "",
+		SelfJID:           m.SelfJIDString(),
+		OriginalTimestamp: cm.Timestamp,
+		Timestamp:         now,
 	})
 }
 
-func (m *Manager) downloadAndCache(dl whatsmeow.DownloadableMessage, mimeType, fileName string) (string, []byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+func (m *Manager) downloadAndCache(dl whatsmeow.DownloadableMessage, mimeType, fileName string) (string, string, []byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 
 	data, err := m.client.Download(ctx, dl)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	if len(data) == 0 {
-		return "", nil, fmt.Errorf("media kosong")
+		return "", "", nil, fmt.Errorf("media kosong")
 	}
 
 	id := randomID(16)
 	ext := extFromMime(mimeType)
 	path := filepath.Join(m.cacheDir, id+ext)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return "", data, fmt.Errorf("simpan cache gagal: %w", err)
+		return "", "", data, fmt.Errorf("simpan cache gagal: %w", err)
 	}
 
 	m.cacheMu.Lock()
@@ -1021,7 +1365,7 @@ func (m *Manager) downloadAndCache(dl whatsmeow.DownloadableMessage, mimeType, f
 	m.evictOldMediaLocked()
 	m.cacheMu.Unlock()
 
-	return id, data, nil
+	return id, path, data, nil
 }
 
 func (m *Manager) evictOldMediaLocked() {
@@ -1050,24 +1394,61 @@ func (m *Manager) evictOldMediaLocked() {
 }
 
 func (m *Manager) putCachedMessage(cm cachedMessage) {
-	m.cacheMu.Lock()
-	defer m.cacheMu.Unlock()
-	if _, exists := m.msgCache[cm.MessageID]; !exists {
-		m.msgOrder = append(m.msgOrder, cm.MessageID)
+	if m.cacheDB == nil {
+		return
 	}
-	m.msgCache[cm.MessageID] = cm
-	for len(m.msgOrder) > maxCachedMessages {
-		oldest := m.msgOrder[0]
-		m.msgOrder = m.msgOrder[1:]
-		delete(m.msgCache, oldest)
+	isGroup := 0
+	if cm.IsGroup {
+		isGroup = 1
 	}
+	isStatus := 0
+	if cm.IsStatus {
+		isStatus = 1
+	}
+	isFromMe := 0
+	if cm.IsFromMe {
+		isFromMe = 1
+	}
+	_, err := m.cacheDB.Exec(`
+		INSERT OR REPLACE INTO ad_messages
+		(message_id, chat_jid, sender_jid, sender_name, source_label, message_type, text_content, caption,
+		 is_group, is_status, is_from_me, media_id, media_path, mime_type, file_name, size_bytes, timestamp)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, cm.MessageID, cm.ChatJID, cm.SenderJID, cm.SenderName, cm.SourceLabel, cm.MessageType, cm.Text, cm.Caption,
+		isGroup, isStatus, isFromMe, cm.MediaID, cm.MediaPath, cm.MimeType, cm.FileName, cm.SizeBytes, cm.Timestamp)
+	if err != nil {
+		log.Printf("WARN: insert ad_messages failed: %v", err)
+	}
+	// Keep row count bounded
+	_, _ = m.cacheDB.Exec(`
+		DELETE FROM ad_messages WHERE message_id NOT IN (
+			SELECT message_id FROM ad_messages ORDER BY timestamp DESC LIMIT ?
+		)
+	`, maxCachedMessages)
 }
 
 func (m *Manager) getCachedMessage(id string) (cachedMessage, bool) {
-	m.cacheMu.Lock()
-	defer m.cacheMu.Unlock()
-	cm, ok := m.msgCache[id]
-	return cm, ok
+	if m.cacheDB == nil || strings.TrimSpace(id) == "" {
+		return cachedMessage{}, false
+	}
+	var cm cachedMessage
+	var isGroup, isStatus, isFromMe int
+	err := m.cacheDB.QueryRow(`
+		SELECT message_id, chat_jid, sender_jid, sender_name, source_label, message_type, text_content, caption,
+		       is_group, is_status, is_from_me, media_id, media_path, mime_type, file_name, size_bytes, timestamp
+		FROM ad_messages WHERE message_id = ? LIMIT 1
+	`, id).Scan(
+		&cm.MessageID, &cm.ChatJID, &cm.SenderJID, &cm.SenderName, &cm.SourceLabel, &cm.MessageType,
+		&cm.Text, &cm.Caption, &isGroup, &isStatus, &isFromMe, &cm.MediaID, &cm.MediaPath,
+		&cm.MimeType, &cm.FileName, &cm.SizeBytes, &cm.Timestamp,
+	)
+	if err != nil {
+		return cachedMessage{}, false
+	}
+	cm.IsGroup = isGroup != 0
+	cm.IsStatus = isStatus != 0
+	cm.IsFromMe = isFromMe != 0
+	return cm, true
 }
 
 func randomID(nBytes int) string {
@@ -1105,6 +1486,8 @@ func extFromMime(mime string) string {
 		return ".ogg"
 	case strings.Contains(lower, "mpeg"), strings.Contains(lower, "mp3"):
 		return ".mp3"
+	case strings.Contains(lower, "m4a"):
+		return ".m4a"
 	case strings.Contains(lower, "pdf"):
 		return ".pdf"
 	default:
@@ -1132,5 +1515,8 @@ func normalizeUserJID(raw string) string {
 
 func (m *Manager) Close() {
 	m.client.Disconnect()
+	if m.cacheDB != nil {
+		_ = m.cacheDB.Close()
+	}
 	_ = m.container.Close()
 }

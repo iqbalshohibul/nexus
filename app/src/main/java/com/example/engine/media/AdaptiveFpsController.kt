@@ -52,7 +52,12 @@ object AdaptiveFpsController {
         val bpp = if (meta.bitrateBps > 0) meta.bitrateBps.toDouble() / (pixels * sourceFps) else 0.08
         val complexityFactor = bpp.coerceIn(0.05, 0.25) / 0.08
 
-        val startDim = 512
+        val startDim = when {
+            highQualityMode -> 512
+            durationSec <= 3.0 -> 512
+            durationSec <= 6.0 -> 384
+            else -> 320
+        }
         val aspect = aspectSize(meta.width, meta.height, meta.rotationDegrees, startDim)
         val clampedQuality = initialQuality.coerceIn(20, 100)
         val startQuality = if (highQualityMode) max(clampedQuality, 80).coerceAtMost(100) else clampedQuality

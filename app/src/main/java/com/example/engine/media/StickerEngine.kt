@@ -130,15 +130,20 @@ class StickerEngine(
             return StickerJobResult(success = false, error = "Gagal membaca metadata video: ${e.message}")
         }
 
-        val wantsMp4 = normalizedMode == "MP4" ||
-            (meta.hasAudio && (normalizedMode in setOf("AUTO", "AUDIO", "SPLIT") || settings.stickerIncludeAudioOpus))
+        val wantsMp4 = normalizedMode == "MP4" || normalizedMode == "SPLIT"
         val wantsSticker = normalizedMode != "MP4"
+        val wantsAudio = meta.hasAudio && normalizedMode != "MUTE"
+        val maxDurationMs = settings.stickerMaxDurationSec * 1000L
 
         var mp4File: File? = null
+        var extractedAudio: MediaProcessingEngine.ExtractedAudio? = null
         var warning: String? = null
 
-        if (settings.stickerIncludeAudioOpus && meta.hasAudio) {
-            warning = "Audio Opus disertakan melalui output MP4 pendamping karena format stiker WebP standar WhatsApp tidak mendukung audio tertanam."
+        if (wantsAudio) {
+            extractedAudio = media.extractAudioTrack(videoFile, maxDurationMs = maxDurationMs)
+            if (extractedAudio != null) {
+                warning = "Audio (${extractedAudio.file.extension.uppercase()}) diekstrak sebagai Voice Note/Audio pendamping karena format stiker WebP standar WhatsApp tidak mendukung audio tertanam."
+            }
         }
 
         if (wantsMp4) {
@@ -147,7 +152,7 @@ class StickerEngine(
                 mp4File = media.trimAndRemuxMp4WithAudio(
                     inputFile = videoFile,
                     outputFile = candidateMp4,
-                    maxDurationMs = settings.stickerMaxDurationSec * 1000L
+                    maxDurationMs = maxDurationMs
                 )
             } catch (e: Exception) {
                 candidateMp4.delete()
@@ -161,7 +166,11 @@ class StickerEngine(
                 success = mp4File != null,
                 mp4Path = mp4File?.absolutePath,
                 mp4SizeBytes = mp4File?.length() ?: 0L,
-                durationMs = meta.durationMs.coerceAtMost(settings.stickerMaxDurationSec * 1000L),
+                audioPath = extractedAudio?.file?.absolutePath,
+                audioMimeType = extractedAudio?.mimeType,
+                audioSizeBytes = extractedAudio?.sizeBytes ?: 0L,
+                isPtt = extractedAudio?.isPtt ?: false,
+                durationMs = meta.durationMs.coerceAtMost(maxDurationMs),
                 hasAudio = meta.hasAudio,
                 warning = warning,
                 error = if (mp4File == null) warning else null
@@ -179,47 +188,72 @@ class StickerEngine(
             highQualityMode = highQuality
         )
 
-        var lastError: String? = null
-        var retried = false
-        var attempt = 0
         val outWebp = media.createTempFile("anim_stk", "webp")
+        var retried = false
+        var lastError: String? = null
 
-        while (attempt <= 6) {
+        // Decode video AT MOST 2 passes (fast single pass + optional smaller fallback only if still > maxBytes)
+        for (pass in 0..1) {
             try {
-                val timestamps = AdaptiveFpsController.buildMonotonicTimestampsUs(plan.trimDurationMs, plan.targetFps)
-                val frames = media.extractSequentialFramesAsWebp(
+                val rawTimestamps = AdaptiveFpsController.buildMonotonicTimestampsUs(plan.trimDurationMs, plan.targetFps)
+                val maxFramesCap = if (pass == 0) 48 else 28
+                val timestamps = downsampleTimestamps(rawTimestamps, maxFramesCap)
+
+                val decodedFrames = media.extractSequentialFramesAsWebp(
                     videoFile = videoFile,
                     timestampsUs = timestamps,
                     targetWidth = plan.targetWidth,
                     targetHeight = plan.targetHeight,
                     quality = plan.quality
                 )
-                if (frames.size < 2) {
-                    throw IllegalStateException("Frame video tidak cukup (${frames.size}) untuk animasi.")
+                if (decodedFrames.size < 2) {
+                    throw IllegalStateException("Frame video tidak cukup (${decodedFrames.size}) untuk animasi.")
                 }
 
-                val report = AnimatedWebpEncoder.muxAnimatedWebp(
-                    frames = frames,
+                var activeFrames = decodedFrames
+                var effectiveFps = ((activeFrames.size * 1000.0) / plan.trimDurationMs.coerceAtLeast(100L)).toInt().coerceAtLeast(1)
+
+                // Fast in-memory subsampling loop (takes milliseconds instead of re-seeking video!)
+                var subAttempt = 0
+                var report = AnimatedWebpEncoder.muxAnimatedWebp(
+                    frames = activeFrames,
                     canvasWidth = plan.targetWidth,
                     canvasHeight = plan.targetHeight,
                     outputFile = outWebp
                 )
+                while (report.isValid && report.totalSizeBytes > plan.maxBytes && activeFrames.size > 10 && subAttempt < 4) {
+                    subAttempt++
+                    retried = true
+                    val ratio = plan.maxBytes.toDouble() / report.totalSizeBytes.toDouble()
+                    val targetCount = (activeFrames.size * ratio * 0.90).toInt().coerceIn(8, activeFrames.size - 1)
+                    activeFrames = subsampleFramesPreservingDuration(activeFrames, targetCount)
+                    effectiveFps = ((activeFrames.size * 1000.0) / plan.trimDurationMs.coerceAtLeast(100L)).toInt().coerceAtLeast(1)
+                    report = AnimatedWebpEncoder.muxAnimatedWebp(
+                        frames = activeFrames,
+                        canvasWidth = plan.targetWidth,
+                        canvasHeight = plan.targetHeight,
+                        outputFile = outWebp
+                    )
+                }
 
                 if (!report.isValid) {
                     throw IllegalStateException(report.reason)
                 }
 
-                if (report.totalSizeBytes <= plan.maxBytes) {
+                if (report.totalSizeBytes <= plan.maxBytes || pass == 1) {
                     repo.log(
                         "INFO",
                         "StickerEngine",
-                        "Animated WebP selesai: ${report.totalSizeBytes / 1024}KB, ${report.frameCount}f @ ${plan.targetFps}fps, ${plan.targetWidth}x${plan.targetHeight} (batas ${plan.maxBytes / 1024}KB)"
+                        "Animated WebP selesai: ${report.totalSizeBytes / 1024}KB, ${report.frameCount}f @ ${effectiveFps}fps, ${plan.targetWidth}x${plan.targetHeight} (pass=${pass + 1}, audio=${extractedAudio != null})"
                     )
                     if (meta.durationMs > plan.trimDurationMs) {
                         val trimMsg = "Video dipotong ke ${plan.trimDurationMs / 1000}s sesuai batas durasi."
                         warning = if (warning == null) trimMsg else "$warning | $trimMsg"
                     }
-                    if (report.totalSizeBytes > AdaptiveFpsController.HARD_MAX_BYTES || plan.trimDurationMs > 10_000L) {
+                    if (report.totalSizeBytes > plan.maxBytes) {
+                        val limitMsg = "Ukuran hasil (${report.totalSizeBytes / 1024}KB) sedikit di atas target ${plan.maxBytes / 1024}KB."
+                        warning = if (warning == null) limitMsg else "$warning | $limitMsg"
+                    } else if (report.totalSizeBytes > AdaptiveFpsController.HARD_MAX_BYTES || plan.trimDurationMs > 10_000L) {
                         val compatMsg = "Peringatan kompatibilitas WhatsApp: ukuran > 1 MB atau durasi > 10 detik mungkin ditolak oleh WhatsApp."
                         warning = if (warning == null) compatMsg else "$warning | $compatMsg"
                     }
@@ -229,8 +263,12 @@ class StickerEngine(
                         webpSizeBytes = report.totalSizeBytes,
                         mp4Path = mp4File?.absolutePath,
                         mp4SizeBytes = mp4File?.length() ?: 0L,
+                        audioPath = extractedAudio?.file?.absolutePath,
+                        audioMimeType = extractedAudio?.mimeType,
+                        audioSizeBytes = extractedAudio?.sizeBytes ?: 0L,
+                        isPtt = extractedAudio?.isPtt ?: false,
                         frameCount = report.frameCount,
-                        appliedFps = plan.targetFps,
+                        appliedFps = effectiveFps,
                         appliedDimension = maxOf(plan.targetWidth, plan.targetHeight),
                         appliedQuality = plan.quality,
                         durationMs = plan.trimDurationMs,
@@ -242,42 +280,23 @@ class StickerEngine(
                     )
                 }
 
-                // Over configured maxBytes: step down via Adaptive FPS Controller
-                attempt++
+                // Still over limit even after frame subsampling -> single lighter dimension/quality re-decode
                 retried = true
-                val next = AdaptiveFpsController.stepDownPlan(plan, report.totalSizeBytes, meta, attempt)
-                    ?: run {
-                        val limitMsg = "Ukuran hasil (${report.totalSizeBytes / 1024}KB) masih melebihi batas ${plan.maxBytes / 1024}KB pada kualitas minimum."
-                        warning = if (warning == null) limitMsg else "$warning | $limitMsg"
-                        return StickerJobResult(
-                            success = true,
-                            webpPath = outWebp.absolutePath,
-                            webpSizeBytes = report.totalSizeBytes,
-                            mp4Path = mp4File?.absolutePath,
-                            mp4SizeBytes = mp4File?.length() ?: 0L,
-                            frameCount = report.frameCount,
-                            appliedFps = plan.targetFps,
-                            appliedDimension = maxOf(plan.targetWidth, plan.targetHeight),
-                            appliedQuality = plan.quality,
-                            durationMs = plan.trimDurationMs,
-                            isAnimated = true,
-                            hasAudio = meta.hasAudio,
-                            validWebpHeader = report.isValid,
-                            retriedWithLighterParams = true,
-                            warning = warning
-                        )
-                    }
-                plan = next
+                val nextDim = (maxOf(plan.targetWidth, plan.targetHeight) * 2 / 3).coerceIn(220, 320)
+                val aspect = AdaptiveFpsController.aspectSize(meta.width, meta.height, meta.rotationDegrees, nextDim)
+                plan = plan.copy(
+                    targetWidth = aspect.first,
+                    targetHeight = aspect.second,
+                    quality = (plan.quality - 20).coerceAtLeast(32),
+                    targetFps = plan.targetFps.coerceAtMost(8)
+                )
             } catch (e: Exception) {
                 lastError = e.message
-                if (settings.stickerAutoRetry && !retried) {
+                if (pass == 0 && settings.stickerAutoRetry) {
                     retried = true
-                    attempt++
-                    val next = AdaptiveFpsController.stepDownPlan(plan, plan.maxBytes * 2, meta, attempt)
-                    if (next != null) {
-                        plan = next
-                        continue
-                    }
+                    val aspect = AdaptiveFpsController.aspectSize(meta.width, meta.height, meta.rotationDegrees, 256)
+                    plan = plan.copy(targetWidth = aspect.first, targetHeight = aspect.second, quality = 42, targetFps = 6)
+                    continue
                 }
                 break
             }
@@ -289,10 +308,37 @@ class StickerEngine(
             success = false,
             mp4Path = mp4File?.absolutePath,
             mp4SizeBytes = mp4File?.length() ?: 0L,
+            audioPath = extractedAudio?.file?.absolutePath,
+            audioMimeType = extractedAudio?.mimeType,
+            audioSizeBytes = extractedAudio?.sizeBytes ?: 0L,
+            isPtt = extractedAudio?.isPtt ?: false,
             hasAudio = meta.hasAudio,
             retriedWithLighterParams = retried,
             error = lastError ?: "Encoding animated WebP gagal."
         )
+    }
+
+    private fun downsampleTimestamps(timestamps: List<Long>, maxCount: Int): List<Long> {
+        if (timestamps.size <= maxCount || maxCount < 2) return timestamps
+        val step = (timestamps.size - 1).toDouble() / (maxCount - 1).toDouble()
+        return (0 until maxCount).map { i -> timestamps[(i * step).toInt().coerceIn(0, timestamps.lastIndex)] }
+            .distinct()
+    }
+
+    private fun subsampleFramesPreservingDuration(frames: List<WebpFrameChunk>, targetCount: Int): List<WebpFrameChunk> {
+        if (frames.size <= targetCount || targetCount < 2) return frames
+        val result = mutableListOf<WebpFrameChunk>()
+        val keepIndices = (0 until targetCount).map { i ->
+            ((i.toDouble() * (frames.size - 1)) / (targetCount - 1)).toInt().coerceIn(0, frames.lastIndex)
+        }.toSet().sorted()
+
+        for (k in keepIndices.indices) {
+            val start = keepIndices[k]
+            val end = if (k + 1 < keepIndices.size) keepIndices[k + 1] else frames.size
+            val totalDur = (start until end).sumOf { frames[it].durationMs }.coerceIn(33, 1000)
+            result.add(WebpFrameChunk(webpBytes = frames[start].webpBytes, durationMs = totalDur))
+        }
+        return result
     }
 
     suspend fun convertStickerToPng(webpFile: File): File {

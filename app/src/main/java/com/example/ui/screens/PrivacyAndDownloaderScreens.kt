@@ -38,7 +38,7 @@ fun AntiDeleteSettingsScreen(viewModel: NexusViewModel) {
             NexusCard {
                 SectionHeader(
                     "Anti-Delete / Ghost Mode",
-                    "Metadata dicatat secepat mungkin sebelum download media agar event revoke tidak mengalahkan pencatatan."
+                    "Riwayat persisten SQLite (24 jam / maks. 1500 pesan & 160 MB media) lengkap dengan metadata sumber: Status WA (Story), Grup, atau Chat Pribadi."
                 )
                 Spacer(Modifier.height(8.dp))
                 SwitchSettingRow("Anti-Delete ON/OFF", "Aktifkan deteksi revoke & hapus pesan", s.antiDeleteEnabled, { viewModel.updateSetting("antiDeleteEnabled", it) }, Icons.Outlined.History, "antidelete_master_switch")
