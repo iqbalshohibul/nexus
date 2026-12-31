@@ -52,6 +52,7 @@ class NexusRobolectricIntegrationTest {
             antiDelete = antiDelete,
             viewOnce = ViewOnceEngine(repo, backend),
             stickerEngine = sticker,
+            mediaEngine = media,
             downloader = DownloaderEngine(repo, media, backend),
             groupEngine = GroupManagementEngine(repo, backend),
             aiEngine = AiEngine(repo)
@@ -82,7 +83,9 @@ class NexusRobolectricIntegrationTest {
             text = "Pesan rahasia sebelum dihapus"
         )
         assertTrue(antiDelete.captureMessageMetadata(msg))
-        val summary = antiDelete.handleRevokeEvent("MSG_001")
+        val summary = antiDelete.handleRevokeEvent(
+            IncomingWaEvent(type = "revoke", messageId = "MSG_001", chatJid = "628111@s.whatsapp.net")
+        )
         assertTrue(summary.contains("Pesan rahasia sebelum dihapus"))
         val deleted = repo.deletedMessagesFlow.first()
         assertEquals(1, deleted.size)

@@ -2,6 +2,8 @@ package com.example
 
 import android.app.Application
 import com.example.data.local.NexusDatabase
+import com.example.data.model.ConnectionStatus
+import com.example.data.model.EmbeddedProcessStatus
 import com.example.data.repository.NexusRepository
 import com.example.engine.core.*
 import com.example.engine.features.*
@@ -11,6 +13,7 @@ import com.example.security.SecureKeyStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -38,6 +41,7 @@ class AppContainer(app: Application) {
         antiDelete = antiDeleteEngine,
         viewOnce = viewOnceEngine,
         stickerEngine = stickerEngine,
+        mediaEngine = mediaEngine,
         downloader = downloaderEngine,
         groupEngine = groupEngine,
         aiEngine = aiEngine
@@ -57,13 +61,31 @@ class AppContainer(app: Application) {
             repository.runRetentionCleanup()
             if (settings.backendMode == "EMBEDDED") {
                 embeddedBackendManager.start()
+            } else {
+                // In external mode, opportunistically connect event stream if backend is already up
+                launch { backendClient.ensureConnectedAndStreaming() }
             }
             repository.log("INFO", "Core", "NEXUS Bot runtime dimulai (mode=${settings.backendMode}, CMD=${settings.commandWorkers}, Media=${settings.mediaWorkers}).")
+
+            // Auto-connect WebSocket & sync settings as soon as embedded backend reports RUNNING
+            launch {
+                embeddedBackendManager.status.collect { procStatus ->
+                    if (procStatus == EmbeddedProcessStatus.RUNNING) {
+                        var connected = backendClient.ensureConnectedAndStreaming()
+                        var retries = 0
+                        while (!connected && retries < 6) {
+                            delay(2_000L)
+                            connected = backendClient.ensureConnectedAndStreaming()
+                            retries++
+                        }
+                    }
+                }
+            }
 
             // Sync settings automatically whenever WhatsApp backend reports CONNECTED
             launch {
                 backendClient.status.collect { st ->
-                    if (st == com.example.data.model.ConnectionStatus.CONNECTED) {
+                    if (st == ConnectionStatus.CONNECTED) {
                         backendClient.syncConfigToBackend()
                     }
                 }
@@ -71,7 +93,7 @@ class AppContainer(app: Application) {
 
             // Route real incoming WebSocket events into the bounded EventDispatcher
             backendClient.events.collect { event ->
-                val lane = if (event.messageType in setOf("IMAGE", "VIDEO", "AUDIO", "STICKER")) {
+                val lane = if (event.messageType in setOf("IMAGE", "VIDEO", "AUDIO", "STICKER") || event.type == "view_once") {
                     JobLane.MEDIA
                 } else {
                     JobLane.COMMAND
@@ -82,7 +104,7 @@ class AppContainer(app: Application) {
                         lane = lane,
                         jobType = event.type.uppercase(),
                         title = "${event.type} ${event.messageType}",
-                        timeoutMs = if (lane == JobLane.MEDIA) 60_000L else 15_000L,
+                        timeoutMs = if (lane == JobLane.MEDIA) 60_000L else 20_000L,
                         maxRetries = if (lane == JobLane.MEDIA) 1 else 0
                     ) {
                         val res = commandRouter.handleIncomingEvent(event)

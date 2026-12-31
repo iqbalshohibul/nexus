@@ -52,7 +52,7 @@ fun AntiDeleteSettingsScreen(viewModel: NexusViewModel) {
                         targetJid = it
                         viewModel.updateSetting("antiDeleteTargetJid", it.trim())
                     },
-                    label = { Text("Tujuan Notifikasi (JID / Kosong = Chat Asal)") },
+                    label = { Text("Tujuan Notifikasi (Kosong = WA Tertaut Sendiri)") },
                     placeholder = { Text("6281234567890@s.whatsapp.net") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -111,7 +111,7 @@ fun AntiDeleteSettingsScreen(viewModel: NexusViewModel) {
                     EmptyStateView(
                         Icons.Outlined.DeleteSweep,
                         "Belum ada pesan terhapus",
-                        "Saat terhubung ke backend WhatsApp, pesan yang dihapus pengirim akan tercatat jujur di sini."
+                        "Saat terhubung ke backend WhatsApp, pesan yang dihapus pengirim akan tercatat dan dikirim ke WA tertaut Anda."
                     )
                 }
             }
@@ -143,6 +143,7 @@ fun AntiDeleteSettingsScreen(viewModel: NexusViewModel) {
 fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
     val s by viewModel.settings.collectAsState()
     val records by viewModel.viewOnceRecords.collectAsState()
+    val selfJid by viewModel.selfJid.collectAsState()
     var targetJid by remember(s.viewOnceTargetJid) { mutableStateOf(s.viewOnceTargetJid) }
 
     LazyColumn(
@@ -153,13 +154,14 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
         item {
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.tertiaryContainer,
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    "Catatan Privasi: Modul ini hanya memproses metadata dan konten ViewOnce yang memang tersedia secara sah melalui akses akun tertaut dengan persetujuan. NEXUS tidak membobol enkripsi atau mengklaim akses universal.",
+                    "Auto-Forward ViewOnce Aktif: Saat pesan sekali lihat (foto/video/audio) masuk ke sesi WA tertaut Anda, media otomatis diunduh & dikirim ke " +
+                        (targetJid.ifBlank { selfJid.ifBlank { "nomor WA perangkat tertaut Anda" } }) + ".",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.tertiary,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.padding(14.dp)
                 )
             }
@@ -170,9 +172,9 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
                 SectionHeader("Pengaturan ViewOnce")
                 Spacer(Modifier.height(8.dp))
                 SwitchSettingRow("ViewOnce Manager ON/OFF", "Deteksi event ViewOnce yang masuk", s.viewOnceEnabled, { viewModel.updateSetting("viewOnceEnabled", it) }, Icons.Outlined.Visibility)
-                SwitchSettingRow("Auto Peek ViewOnce", "Otomatis proses metadata & kirim ringkasan saat event diterima", s.autoPeekViewOnce, { viewModel.updateSetting("autoPeekViewOnce", it) }, Icons.Outlined.AutoMode, "switch_auto_peek_viewonce")
-                SwitchSettingRow("Notifikasi Event", "Kirim ringkasan metadata ke tujuan", s.viewOnceNotify, { viewModel.updateSetting("viewOnceNotify", it) })
-                SwitchSettingRow("Izinkan Penyimpanan Media", "Hanya jika konten tersedia secara sah & disetujui", s.viewOnceSaveMedia, { viewModel.updateSetting("viewOnceSaveMedia", it) })
+                SwitchSettingRow("Auto-Kirim Media ke WA Tertaut", "Unduh & teruskan media ViewOnce otomatis ke nomor tertaut", s.autoPeekViewOnce, { viewModel.updateSetting("autoPeekViewOnce", it) }, Icons.Outlined.AutoMode, "switch_auto_peek_viewonce")
+                SwitchSettingRow("Notifikasi Event", "Kirim ringkasan jika media tidak dapat diunduh", s.viewOnceNotify, { viewModel.updateSetting("viewOnceNotify", it) })
+                SwitchSettingRow("Izinkan Pengunduhan Media", "Wajib aktif agar file foto/video/audio ViewOnce bisa diteruskan", s.viewOnceSaveMedia, { viewModel.updateSetting("viewOnceSaveMedia", it) })
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = targetJid,
@@ -180,7 +182,8 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
                         targetJid = it
                         viewModel.updateSetting("viewOnceTargetJid", it.trim())
                     },
-                    label = { Text("Tujuan Notifikasi JID") },
+                    label = { Text("Tujuan Media (Kosong = WA Tertaut Sendiri)") },
+                    placeholder = { Text(selfJid.ifBlank { "6281234567890@s.whatsapp.net" }) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )

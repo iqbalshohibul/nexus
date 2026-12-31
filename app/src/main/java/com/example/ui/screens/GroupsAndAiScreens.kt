@@ -110,14 +110,19 @@ fun GroupManagementScreen(viewModel: NexusViewModel) {
 @Composable
 fun AiSettingsScreen(viewModel: NexusViewModel) {
     val s by viewModel.settings.collectAsState()
+    val hasGeminiKey by viewModel.hasGeminiKey.collectAsState()
     val hasCustomKey by viewModel.hasCustomAiKey.collectAsState()
     val busy by viewModel.aiBusy.collectAsState()
     val response by viewModel.aiResponse.collectAsState()
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
 
+    var geminiKeyInput by remember { mutableStateOf("") }
     var customKeyInput by remember { mutableStateOf("") }
     var customUrl by remember(s.aiCustomBaseUrl) { mutableStateOf(s.aiCustomBaseUrl) }
     var customModel by remember(s.aiCustomModel) { mutableStateOf(s.aiCustomModel) }
     var testPrompt by remember { mutableStateOf("") }
+    val appCheckMode = remember(response) { viewModel.getAppCheckMode() }
+    val debugToken = remember(response) { viewModel.getCurrentAppCheckDebugToken() }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -134,7 +139,7 @@ fun AiSettingsScreen(viewModel: NexusViewModel) {
                 ) {
                     SectionHeader(
                         "Gemini AI (Firebase AI Logic)",
-                        "Aktif otomatis via App Check — tidak memerlukan API key."
+                        "Mode utama: tanpa API key via App Check. Mendukung fallback API key opsional untuk APK sideload/GitHub."
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -143,12 +148,39 @@ fun AiSettingsScreen(viewModel: NexusViewModel) {
                     color = MaterialTheme.colorScheme.primaryContainer,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        "Model Utama: gemini-4-hydrogen (LOW)  •  Failover: gemini-3.5-flash-lite (MINIMAL)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "Model Utama: gemini-4-hydrogen (LOW)  •  Failover: gemini-3.5-flash-lite (MINIMAL)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            "App Check: $appCheckMode",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        if (!debugToken.isNullOrBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    "Debug Token: ${debugToken.take(12)}...",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = {
+                                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(debugToken))
+                                    },
+                                    modifier = Modifier.testTag("copy_appcheck_token_button")
+                                ) {
+                                    Text("Salin Token")
+                                }
+                            }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
@@ -191,6 +223,42 @@ fun AiSettingsScreen(viewModel: NexusViewModel) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(response.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
+                    }
+                }
+            }
+        }
+
+        // Optional encrypted Gemini API Key fallback for sideloaded GitHub Actions APK
+        item {
+            NexusCard {
+                SectionHeader(
+                    "Fallback Gemini API Key (Opsional)",
+                    "Jika APK dari GitHub Actions ditolak App Check (403 / token debug belum terdaftar di Firebase Console), masukkan API key pribadi Anda. Disimpan terenkripsi AES-256-GCM di Android Keystore."
+                )
+                Spacer(Modifier.height(10.dp))
+                SecretInputField(
+                    value = geminiKeyInput,
+                    onValueChange = { geminiKeyInput = it },
+                    label = "Gemini API Key (Opsional)",
+                    placeholder = "AIza...",
+                    isConfigured = hasGeminiKey
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { viewModel.saveGeminiKey(geminiKeyInput); geminiKeyInput = "" },
+                        enabled = geminiKeyInput.isNotBlank(),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("save_gemini_key_button")
+                    ) {
+                        Text("Simpan Key")
+                    }
+                    if (hasGeminiKey) {
+                        OutlinedButton(
+                            onClick = { viewModel.saveGeminiKey("") },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Hapus")
+                        }
                     }
                 }
             }

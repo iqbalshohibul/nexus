@@ -1,5 +1,6 @@
 package com.example.engine.core
 
+import android.app.ActivityManager
 import android.content.Context
 import com.example.data.model.EmbeddedProcessStatus
 import com.example.data.repository.NexusRepository
@@ -19,9 +20,8 @@ import java.util.concurrent.TimeUnit
  * packaged inside `applicationInfo.nativeLibraryDir` for 100% Standalone Single-APK execution
  * without requiring Termux.
  *
- * When running a preview build where `libnexusbackend.so` is not bundled, reports
- * [EmbeddedProcessStatus.UNAVAILABLE] cleanly so the user can build the full standalone APK
- * via GitHub Actions or switch to External mode (Termux/VPS).
+ * Includes dynamic Go runtime memory tuning (GOMEMLIMIT / GOGC) tailored to device RAM
+ * and automatic pruning of stale temp files.
  */
 class EmbeddedBackendManager(
     private val context: Context,
@@ -37,6 +37,9 @@ class EmbeddedBackendManager(
 
     private val _restartCount = MutableStateFlow(0)
     val restartCount: StateFlow<Int> = _restartCount.asStateFlow()
+
+    private val _goMemLimitMb = MutableStateFlow(computeRecommendedGoMemLimitMb())
+    val goMemLimitMb: StateFlow<Int> = _goMemLimitMb.asStateFlow()
 
     @Volatile
     private var process: Process? = null
@@ -58,6 +61,24 @@ class EmbeddedBackendManager(
 
     fun getLocalBaseUrl(): String = "http://127.0.0.1:$DEFAULT_PORT"
 
+    fun computeRecommendedGoMemLimitMb(): Int {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            val totalMb = (info.totalMem / (1024L * 1024L)).toInt()
+            // Allocate ~8% of device RAM to Go backend soft limit (clamped 192MiB..512MiB)
+            when {
+                totalMb >= 8192 -> 512
+                totalMb >= 6144 -> 384
+                totalMb >= 4096 -> 256
+                else -> 192
+            }
+        } catch (_: Exception) {
+            256
+        }
+    }
+
     @Synchronized
     fun start() {
         val bin = resolveBackendBinary()
@@ -66,7 +87,7 @@ class EmbeddedBackendManager(
             _status.value = EmbeddedProcessStatus.UNAVAILABLE
             val msg = "Binary embedded ($BINARY_NAME) belum ada di APK ini. Build melalui GitHub Actions (build-standalone-apk.yml) agar backend Go otomatis dibundel, atau pilih mode External (Termux / VPS)."
             _lastError.value = msg
-            scope.launch { repo.log("WARN", "BACKEND", msg) }
+            scope.launch { runCatching { repo.log("WARN", "BACKEND", msg) } }
             return
         }
 
@@ -90,7 +111,7 @@ class EmbeddedBackendManager(
         if (_status.value != EmbeddedProcessStatus.UNAVAILABLE) {
             _status.value = EmbeddedProcessStatus.STOPPED
         }
-        scope.launch { repo.log("INFO", "BACKEND", "Embedded backend dihentikan bersih.") }
+        scope.launch { runCatching { repo.log("INFO", "BACKEND", "Embedded backend dihentikan bersih.") } }
     }
 
     fun shutdown() {
@@ -104,8 +125,13 @@ class EmbeddedBackendManager(
             _status.value = EmbeddedProcessStatus.STARTING
             val dbFile = File(context.filesDir, "nexus_wa.db")
             val tempDir = File(context.cacheDir, "nexus_media_tmp").apply { mkdirs() }
+            pruneOldCacheFiles(File(tempDir, "wa_cache"), maxAgeMs = 24L * 3_600_000L)
+
             val authToken = repo.secureStore.getOrCreateBackendAuthToken()
             val optionalFfmpeg = detectOptionalFfmpegPath()
+            val memLimitMb = computeRecommendedGoMemLimitMb()
+            _goMemLimitMb.value = memLimitMb
+            val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
 
             val startedAt = System.currentTimeMillis()
             try {
@@ -125,19 +151,22 @@ class EmbeddedBackendManager(
                 env["AUTH_TOKEN"] = authToken
                 env["HOME"] = context.filesDir.absolutePath
                 env["TMPDIR"] = tempDir.absolutePath
+                // Mobile RAM/CPU headroom tuning for embedded Go runtime
+                env["GOMEMLIMIT"] = "${memLimitMb}MiB"
+                env["GOGC"] = "60"
+                env["GOMAXPROCS"] = cpuCores.coerceAtMost(4).toString()
                 if (optionalFfmpeg != null) {
                     env["FFMPEG_PATH"] = optionalFfmpeg
                 }
 
-                repo.log("INFO", "BACKEND", "Menjalankan embedded backend ${binary.name} di 127.0.0.1:$DEFAULT_PORT")
+                repo.log("INFO", "BACKEND", "Menjalankan ${binary.name} (127.0.0.1:$DEFAULT_PORT, GOMEMLIMIT=${memLimitMb}MiB, GOMAXPROCS=${env["GOMAXPROCS"]})")
                 val proc = pb.start()
                 process = proc
 
                 val stdoutJob = scope.launch { pipeStream(proc.inputStream, isStderr = false) }
                 val stderrJob = scope.launch { pipeStream(proc.errorStream, isStderr = true) }
 
-                // Wait briefly for loopback port to open before reporting RUNNING
-                val ready = waitForPortReady(DEFAULT_PORT, timeoutMs = 6_000L, proc = proc)
+                val ready = waitForPortReady(DEFAULT_PORT, timeoutMs = 8_000L, proc = proc)
                 if (ready && proc.isAlive) {
                     _status.value = EmbeddedProcessStatus.RUNNING
                     _lastError.value = null
@@ -195,6 +224,16 @@ class EmbeddedBackendManager(
                 }
                 val backoffMs = (2_000L * (1L shl (attempt - 1))).coerceAtMost(30_000L)
                 delay(backoffMs)
+            }
+        }
+    }
+
+    private fun pruneOldCacheFiles(dir: File, maxAgeMs: Long) {
+        if (!dir.exists()) return
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoff) {
+                f.delete()
             }
         }
     }

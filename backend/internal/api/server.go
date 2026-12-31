@@ -2,8 +2,10 @@ package api
 
 import (
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -39,6 +41,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/reconnect", s.withAuth(s.handleReconnect))
 	mux.HandleFunc("POST /api/v1/disconnect", s.withAuth(s.handleDisconnect))
 	mux.HandleFunc("POST /api/v1/send/text", s.withAuth(s.handleSendText))
+	mux.HandleFunc("POST /api/v1/send/sticker", s.withAuth(s.handleSendSticker))
+	mux.HandleFunc("POST /api/v1/send/media", s.withAuth(s.handleSendMedia))
+	mux.HandleFunc("GET /api/v1/media/{id}", s.withAuth(s.handleGetCachedMedia))
 	mux.HandleFunc("POST /api/v1/group/action", s.withAuth(s.handleGroupAction))
 	mux.HandleFunc("GET /api/v1/config", s.withAuth(s.handleGetConfig))
 	mux.HandleFunc("POST /api/v1/config", s.withAuth(s.handleUpdateConfig))
@@ -67,6 +72,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"ok":              true,
 		"connected":       s.wa.IsConnected(),
 		"jid":             s.wa.JIDString(),
+		"selfJid":         s.wa.SelfJIDString(),
 		"ffmpegAvailable": ffmpegErr == nil,
 		"config":          s.wa.GetConfig(),
 		"ts":              time.Now().UnixMilli(),
@@ -90,6 +96,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		"pairingCode": code,
 		"connected":   already,
 		"jid":         s.wa.JIDString(),
+		"selfJid":     s.wa.SelfJIDString(),
 	})
 }
 
@@ -101,6 +108,7 @@ func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"connected": s.wa.IsConnected(),
 		"jid":       s.wa.JIDString(),
+		"selfJid":   s.wa.SelfJIDString(),
 	})
 }
 
@@ -124,6 +132,85 @@ func (s *Server) handleSendText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSendSticker(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ChatJID    string `json:"chatJid"`
+		WebpBase64 string `json:"webpBase64"`
+		IsAnimated bool   `json:"isAnimated"`
+		QuotedID   string `json:"quotedId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 12<<20)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(body.WebpBase64))
+	if err != nil || len(raw) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid webpBase64 payload"})
+		return
+	}
+	target := strings.TrimSpace(body.ChatJID)
+	if target == "" {
+		target = "self"
+	}
+	if err := s.wa.SendSticker(r.Context(), target, raw, body.IsAnimated, body.QuotedID); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "target": target, "bytes": len(raw)})
+}
+
+func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ChatJID  string `json:"chatJid"`
+		MimeType string `json:"mimeType"`
+		Base64   string `json:"base64"`
+		Caption  string `json:"caption"`
+		FileName string `json:"fileName"`
+		QuotedID string `json:"quotedId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 24<<20)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(body.Base64))
+	if err != nil || len(raw) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid base64 payload"})
+		return
+	}
+	target := strings.TrimSpace(body.ChatJID)
+	if target == "" {
+		target = "self"
+	}
+	if err := s.wa.SendMedia(r.Context(), target, raw, body.MimeType, body.Caption, body.FileName, body.QuotedID); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "target": target, "bytes": len(raw)})
+}
+
+func (s *Server) handleGetCachedMedia(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	path, mimeType, fileName, ok := s.wa.GetCachedMedia(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Media tidak ditemukan atau sudah kedaluwarsa"})
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Gagal membaca cache media"})
+		return
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", mimeType)
+	if fileName != "" {
+		w.Header().Set("X-File-Name", fileName)
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleGroupAction(w http.ResponseWriter, r *http.Request) {

@@ -40,7 +40,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     .commit()
                 Log.d(TAG, "App Check debug secret configured successfully.")
             } else {
-                Log.w(TAG, "No debug token found in Intent extra.")
+                Log.w(TAG, "No debug token found in Intent extra (sideloaded debug build).")
             }
 
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
@@ -65,5 +65,40 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         }
     } catch (e: Exception) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
+    }
+}
+
+/**
+ * Returns the locally persisted App Check debug secret (DEBUG builds only),
+ * so users installing a standalone APK from GitHub Actions can register it in Firebase Console
+ * if Firebase AI Logic rejects requests with 403 / App Check error.
+ */
+fun getAppCheckDebugToken(context: Context): String? {
+    if (!BuildConfig.DEBUG) return null
+    return try {
+        val apps = FirebaseApp.getApps(context)
+        if (apps.isEmpty()) return null
+        val persistenceKey = apps.first().persistenceKey
+        val prefs = context.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        prefs.getString(DEBUG_SECRET_KEY, null)?.takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+fun getAppCheckModeSummary(context: Context): String {
+    return if (BuildConfig.DEBUG) {
+        val hasToken = getAppCheckDebugToken(context) != null
+        if (hasToken) "DEBUG (Token tersedia)" else "DEBUG (Token belum dibuat)"
+    } else {
+        val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
+        if (resId != 0 && context.getString(resId).isNotBlank()) {
+            "RELEASE (reCAPTCHA Enterprise)"
+        } else {
+            "RELEASE (Site key tidak ditemukan)"
+        }
     }
 }

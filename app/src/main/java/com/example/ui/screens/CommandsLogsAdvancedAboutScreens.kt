@@ -140,10 +140,21 @@ fun CommandListScreen(viewModel: NexusViewModel) {
 fun ActivityLogsScreen(viewModel: NexusViewModel) {
     val logs by viewModel.recentLogs.collectAsState()
     val jobs by viewModel.recentJobs.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
     var tab by remember { mutableIntStateOf(0) }
     var levelFilter by remember { mutableStateOf("ALL") }
+    var pendingErrorsOnly by remember { mutableStateOf(true) }
     val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
+    val saveLogLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.saveLogsToUri(uri, errorsOnly = pendingErrorsOnly)
+        }
+    }
+
+    val errorCount = remember(logs) { logs.count { it.level == "ERROR" || it.level == "WARN" } }
     val filteredLogs = remember(logs, levelFilter) {
         when (levelFilter) {
             "ALL" -> logs
@@ -159,8 +170,41 @@ fun ActivityLogsScreen(viewModel: NexusViewModel) {
         }
 
         if (tab == 0) {
+            // Download / Share diagnostic error log bar
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        pendingErrorsOnly = true
+                        saveLogLauncher.launch("nexus_error_log_${System.currentTimeMillis()}.txt")
+                    },
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("download_error_log_button")
+                ) {
+                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Log Error ($errorCount)")
+                }
+                FilledTonalButton(
+                    onClick = {
+                        pendingErrorsOnly = false
+                        saveLogLauncher.launch("nexus_full_log_${System.currentTimeMillis()}.txt")
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("download_all_log_button")
+                ) {
+                    Icon(Icons.Outlined.SaveAlt, contentDescription = "Download semua log", modifier = Modifier.size(18.dp))
+                }
+                FilledTonalButton(
+                    onClick = { viewModel.shareLogsFile(context, errorsOnly = errorCount > 0) },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("share_log_button")
+                ) {
+                    Icon(Icons.Outlined.Share, contentDescription = "Bagikan log", modifier = Modifier.size(18.dp))
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -243,12 +287,32 @@ fun ActivityLogsScreen(viewModel: NexusViewModel) {
 fun AdvancedSettingsScreen(viewModel: NexusViewModel) {
     val s by viewModel.settings.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
+    val headroom = remember(telemetry.maxRamMb) { viewModel.getDeviceHeadroomSummary() }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        item {
+            NexusCard {
+                SectionHeader("Kapasitas RAM & CPU", "largeHeap Android aktif & batas memori Go backend disesuaikan otomatis dengan RAM HP.")
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        headroom,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+        }
+
         item {
             NexusCard {
                 SectionHeader("Worker Pool & Antrean", "Perubahan kapasitas diterapkan penuh pada restart service berikutnya.")

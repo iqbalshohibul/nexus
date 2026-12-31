@@ -107,12 +107,16 @@ fun FeatureSettingsScreen(viewModel: NexusViewModel) {
 fun StickerSettingsScreen(viewModel: NexusViewModel) {
     val s by viewModel.settings.collectAsState()
     val busy by viewModel.stickerBusy.collectAsState()
+    val sending by viewModel.stickerSending.collectAsState()
     val result by viewModel.stickerResult.collectAsState()
+    val selfJid by viewModel.selfJid.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     var packName by remember(s.stickerPackName) { mutableStateOf(s.stickerPackName) }
     var author by remember(s.stickerAuthor) { mutableStateOf(s.stickerAuthor) }
     var ttpText by remember { mutableStateOf("NEXUS BOT") }
     var circleCrop by remember { mutableStateOf(false) }
+    var targetContact by remember { mutableStateOf("") }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) viewModel.processImageUriToSticker(uri, circleCrop = circleCrop)
@@ -220,7 +224,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                         else MaterialTheme.colorScheme.errorContainer,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
                                 if (r.success) "Hasil Encoding WebP Valid" else "Encoding Gagal",
                                 style = MaterialTheme.typography.titleSmall,
@@ -249,6 +253,72 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                             }
                             if (!r.error.isNullOrBlank()) {
                                 Text(r.error, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                            }
+
+                            if (r.success && r.webpPath != null) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                Text(
+                                    "Kirim / Export Stiker ke WhatsApp",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Button(
+                                    onClick = { viewModel.sendStickerToWhatsApp(r, "self") },
+                                    enabled = !sending,
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("send_sticker_self_button")
+                                ) {
+                                    Icon(Icons.Outlined.SendToMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (sending) "Mengirim..."
+                                        else "Kirim ke WA Tertaut" + if (selfJid.isNotBlank()) " (${selfJid.substringBefore("@")})" else ""
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = targetContact,
+                                        onValueChange = { targetContact = it },
+                                        label = { Text("Nomor / JID Tujuan") },
+                                        placeholder = { Text("08123456789 / 628...@s.whatsapp.net") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f).testTag("sticker_target_contact_input")
+                                    )
+                                    FilledTonalButton(
+                                        onClick = { viewModel.sendStickerToWhatsApp(r, targetContact) },
+                                        enabled = !sending && targetContact.isNotBlank(),
+                                        modifier = Modifier.height(54.dp).testTag("send_sticker_contact_button")
+                                    ) {
+                                        Icon(Icons.Outlined.Send, contentDescription = "Kirim ke kontak WA")
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.shareMediaFile(context, r.webpPath, "image/webp") },
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("share_sticker_webp_button")
+                                    ) {
+                                        Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Export WebP")
+                                    }
+                                    if (r.mp4Path != null && File(r.mp4Path).exists()) {
+                                        OutlinedButton(
+                                            onClick = { viewModel.sendMp4ToWhatsApp(r, targetContact.ifBlank { "self" }) },
+                                            enabled = !sending,
+                                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("send_mp4_wa_button")
+                                        ) {
+                                            Icon(Icons.Outlined.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Kirim MP4")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

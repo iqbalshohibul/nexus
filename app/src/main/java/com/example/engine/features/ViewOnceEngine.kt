@@ -7,8 +7,9 @@ import com.example.engine.core.WhatsAppBackendClient
 
 /**
  * ViewOnce Management Engine.
- * Logs legitimate ViewOnce event metadata exposed through the user's own linked session
- * and respects user privacy/consent settings without attempting to break encryption.
+ * Logs ViewOnce events received through the user's own linked session and coordinates
+ * automatic media forwarding to the linked device's own WhatsApp number (self-chat)
+ * or configured target JID.
  */
 class ViewOnceEngine(
     private val repo: NexusRepository,
@@ -24,18 +25,24 @@ class ViewOnceEngine(
         val maxBytes = settings.viewOnceMaxSizeMb.toLong() * 1024L * 1024L
         val tooLarge = event.mediaSizeBytes > maxBytes && event.mediaSizeBytes > 0L
         val status = when {
+            event.alreadyForwarded && event.mediaAvailable -> "FORWARDED"
             !settings.autoPeekViewOnce -> "METADATA_ONLY"
             !event.mediaAvailable -> "UNAVAILABLE"
             tooLarge -> "EXPIRED"
             settings.viewOnceSaveMedia -> "AVAILABLE"
             else -> "METADATA_ONLY"
         }
+        val targetDisplay = settings.viewOnceTargetJid.ifBlank {
+            backend.resolveSelfJid().ifBlank { "WA Tertaut (self)" }
+        }
         val note = when {
+            event.alreadyForwarded && event.mediaAvailable ->
+                "Media ViewOnce otomatis dikirim ke $targetDisplay."
             !settings.autoPeekViewOnce -> "Auto-Peek nonaktif; hanya metadata dicatat."
             !event.mediaAvailable -> "Konten media tidak tersedia dari protokol/pengirim."
             tooLarge -> "Ukuran melebihi batas ${settings.viewOnceMaxSizeMb} MB."
             !settings.viewOnceSaveMedia -> "Hanya metadata dicatat (penyimpanan media dinonaktifkan)."
-            else -> "Auto-Peek aktif; metadata dicatat & konten diproses hanya bila tersedia secara sah."
+            else -> "Auto-Peek aktif; media diproses untuk dikirim ke $targetDisplay."
         }
 
         val expiresAt = System.currentTimeMillis() + settings.viewOnceRetentionDays * 86_400_000L
@@ -53,11 +60,13 @@ class ViewOnceEngine(
             )
         )
 
-        repo.log("INFO", "ViewOnce", "Event ${event.messageType} dicatat ($status).")
+        repo.log("INFO", "ViewOnce", "Event ${event.messageType} dicatat ($status, target=$targetDisplay).")
 
-        if (settings.autoPeekViewOnce && settings.viewOnceNotify && settings.viewOnceTargetJid.isNotBlank()) {
+        // Send summary text only if Go backend did not already forward the actual media/summary
+        if (!event.alreadyForwarded && settings.autoPeekViewOnce && settings.viewOnceNotify) {
+            val target = settings.viewOnceTargetJid.ifBlank { backend.resolveSelfJid().ifBlank { "self" } }
             backend.sendTextMessage(
-                settings.viewOnceTargetJid,
+                target,
                 "[VIEWONCE]\nPengirim: ${event.senderName}\nTipe: ${event.messageType}\nStatus: $status\n$note"
             )
         }

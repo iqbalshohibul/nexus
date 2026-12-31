@@ -42,6 +42,7 @@ data class AiReplyResult(
 private const val TAG = "AiEngine"
 private const val PRIMARY_MODEL_ID = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL_ID = "gemini-3.5-flash-lite"
+private const val DIRECT_GEMINI_MODEL_ID = "gemini-2.5-flash"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 
@@ -62,7 +63,8 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 /**
  * AI Engine backed by keyless Firebase AI Logic (Gemini with App Check attestation)
  * as the primary provider, with automatic failover from gemini-4-hydrogen (ThinkingLevel.LOW)
- * to gemini-3.5-flash-lite (ThinkingLevel.MINIMAL), streaming chat, Room memory,
+ * to gemini-3.5-flash-lite (ThinkingLevel.MINIMAL), Room memory, optional user-supplied
+ * Gemini API Key fallback (for sideloaded debug APKs where App Check debug token isn't registered),
  * and optional OpenAI-compatible secondary provider.
  */
 class AiEngine(private val repo: NexusRepository) {
@@ -87,7 +89,6 @@ class AiEngine(private val repo: NexusRepository) {
         )
 
     private val primaryModel by lazy {
-        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL; LOW minimizes latency safely.
         createFirebaseModel(PRIMARY_MODEL_ID, ThinkingLevel.LOW)
     }
 
@@ -135,7 +136,28 @@ class AiEngine(private val repo: NexusRepository) {
 
         val start = System.currentTimeMillis()
         val result = if (provider == "FIREBASE_AI") {
-            callFirebaseAiStreaming(historyPairs, cleanPrompt, onStreamChunk)
+            val fbRes = callFirebaseAiStreaming(historyPairs, cleanPrompt, onStreamChunk)
+            if (!fbRes.success) {
+                val userGeminiKey = repo.secureStore.getSecret(SecureKeyStore.KEY_GEMINI_API)
+                if (userGeminiKey.isNotBlank()) {
+                    repo.log("WARN", "AiEngine", "Firebase AI gagal (${fbRes.text.take(120)}); mencoba fallback dengan Gemini API Key pengguna.")
+                    val directRes = callDirectGeminiApi(userGeminiKey, settings.aiTimeoutSec, historyPairs, cleanPrompt)
+                    if (directRes.success) {
+                        directRes
+                    } else {
+                        AiReplyResult(
+                            false,
+                            "${fbRes.text}\nFallback API Key juga gagal: ${directRes.text}",
+                            "GEMINI_DIRECT",
+                            DIRECT_GEMINI_MODEL_ID
+                        )
+                    }
+                } else {
+                    fbRes
+                }
+            } else {
+                fbRes
+            }
         } else {
             val customKey = repo.secureStore.getSecret(SecureKeyStore.KEY_CUSTOM_AI_API)
             val customRes = callOpenAiCompatible(
@@ -160,7 +182,7 @@ class AiEngine(private val repo: NexusRepository) {
             repo.appendChatMemory(chatJid, "model", result.text)
         }
         if (!result.success) {
-            repo.log("ERROR", "AiEngine", "Permintaan AI gagal: ${result.text}")
+            repo.log("ERROR", "AiEngine", "Permintaan AI gagal [${result.providerUsed}/${result.modelUsed}]: ${result.text}")
         }
         return result.copy(latencyMs = elapsed)
     }
@@ -227,7 +249,77 @@ class AiEngine(private val repo: NexusRepository) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Firebase AI generation failed", e)
-            AiReplyResult(false, e.localizedMessage ?: "Gagal memanggil Gemini via Firebase AI Logic.", "FIREBASE_AI", usedModel)
+            val rawMsg = e.localizedMessage ?: e.message ?: e.javaClass.simpleName
+            val lower = rawMsg.lowercase()
+            val guidance = when {
+                "app check" in lower || "403" in lower || "unregistered" in lower || "too many attempts" in lower ->
+                    "$rawMsg\n\nSolusi: Untuk APK sideload/GitHub Actions, daftarkan Debug Token App Check (lihat di menu AI Settings) di Firebase Console, atau masukkan Gemini API Key pribadi di AI Settings."
+                "not found" in lower || "404" in lower ->
+                    "$rawMsg\n\nModel $usedModel belum tersedia pada proyek Firebase ini. Coba isi Gemini API Key pribadi di AI Settings."
+                else -> "${e.javaClass.simpleName}: $rawMsg"
+            }
+            AiReplyResult(false, guidance, "FIREBASE_AI", usedModel)
+        }
+    }
+
+    private suspend fun callDirectGeminiApi(
+        apiKey: String,
+        timeoutSec: Int,
+        history: List<Pair<String, String>>,
+        prompt: String
+    ): AiReplyResult = withContext(Dispatchers.IO) {
+        val client = OkHttpClient.Builder()
+            .connectTimeout(timeoutSec.coerceIn(10, 90).toLong(), TimeUnit.SECONDS)
+            .readTimeout(timeoutSec.coerceIn(10, 90).toLong(), TimeUnit.SECONDS)
+            .build()
+
+        val contents = JSONArray()
+        history.forEach { (role, text) ->
+            contents.put(
+                JSONObject()
+                    .put("role", if (role == "model") "model" else "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", text)))
+            )
+        }
+        contents.put(
+            JSONObject()
+                .put("role", "user")
+                .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+        )
+
+        val bodyJson = JSONObject()
+            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "Anda adalah asisten NEXUS WhatsApp Bot. Jawab ringkas, jelas, dan ramah dalam bahasa pengguna."))))
+            .put("contents", contents)
+
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$DIRECT_GEMINI_MODEL_ID:generateContent"
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey.trim())
+            .post(bodyJson.toString().toRequestBody(jsonMedia))
+            .build()
+
+        try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext AiReplyResult(false, "Gemini REST HTTP ${resp.code}: ${extractJsonError(raw)}", "GEMINI_DIRECT", DIRECT_GEMINI_MODEL_ID)
+                }
+                val root = JSONObject(raw)
+                val text = root.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?.optJSONObject(0)
+                    ?.optString("text")
+                    .orEmpty()
+                if (text.isBlank()) {
+                    AiReplyResult(false, "Gemini REST mengembalikan respons kosong.", "GEMINI_DIRECT", DIRECT_GEMINI_MODEL_ID)
+                } else {
+                    AiReplyResult(true, text.trim(), "GEMINI_DIRECT", DIRECT_GEMINI_MODEL_ID)
+                }
+            }
+        } catch (e: Exception) {
+            AiReplyResult(false, "Koneksi Gemini REST gagal: ${e.message}", "GEMINI_DIRECT", DIRECT_GEMINI_MODEL_ID)
         }
     }
 

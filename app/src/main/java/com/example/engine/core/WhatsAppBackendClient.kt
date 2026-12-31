@@ -1,8 +1,8 @@
 package com.example.engine.core
 
+import android.util.Base64
 import com.example.data.model.ConnectionStatus
 import com.example.data.repository.NexusRepository
-import com.example.security.SecureKeyStore
 import com.example.security.SecurityUtils
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -15,6 +15,8 @@ import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 data class IncomingWaEvent(
@@ -27,16 +29,24 @@ data class IncomingWaEvent(
     val text: String = "",
     val caption: String = "",
     val quotedText: String = "",
+    val quotedMessageId: String = "",
+    val quotedMessageType: String = "",
+    val quotedMediaId: String = "",
+    val quotedMimeType: String = "",
+    val mediaId: String = "",
+    val mimeType: String = "",
     val isGroup: Boolean = false,
     val isViewOnce: Boolean = false,
     val isFromMe: Boolean = false,
     val isFromBotAdmin: Boolean = false,
     val isSenderAdmin: Boolean = false,
+    val alreadyForwarded: Boolean = false,
     val mediaSizeBytes: Long = 0L,
     val mediaAvailable: Boolean = false,
     val rawStatus: String = "",
     val pairingCode: String = "",
     val jid: String = "",
+    val selfJid: String = "",
     val reason: String = "",
     val timestamp: Long = System.currentTimeMillis()
 )
@@ -49,20 +59,14 @@ data class BackendResult(
 
 /**
  * Real HTTP + WebSocket bridge to the companion Go `whatsmeow` WhatsApp Multi-Device backend.
- *
- * Security & Honesty Rules:
- * - Never generates fake pairing codes.
- * - Never marks status CONNECTED until the real backend reports a live WhatsApp session.
- * - Uses Bearer token stored encrypted in Android Keystore.
- * - Reconnects automatically with bounded exponential backoff.
  */
 class WhatsAppBackendClient(
     private val repo: NexusRepository
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
+        .writeTimeout(40, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
@@ -78,6 +82,9 @@ class WhatsAppBackendClient(
     private val _connectedJid = MutableStateFlow("")
     val connectedJid: StateFlow<String> = _connectedJid.asStateFlow()
 
+    private val _selfJid = MutableStateFlow("")
+    val selfJid: StateFlow<String> = _selfJid.asStateFlow()
+
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
@@ -85,6 +92,8 @@ class WhatsAppBackendClient(
     val events: SharedFlow<IncomingWaEvent> = _events.asSharedFlow()
 
     private var webSocket: WebSocket? = null
+    @Volatile
+    private var wsActive = false
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
     @Volatile
@@ -93,6 +102,7 @@ class WhatsAppBackendClient(
     suspend fun restorePersistedState() {
         val session = repo.getSession()
         _connectedJid.value = session.jid
+        _selfJid.value = stripDeviceSuffix(session.jid)
         _pairingCode.value = session.pairingCode
         // Never assume CONNECTED after process restart until socket verifies live session.
         if (session.status == ConnectionStatus.CONNECTED.name && session.backendUrl.isNotBlank()) {
@@ -101,6 +111,52 @@ class WhatsAppBackendClient(
         } else {
             _status.value = ConnectionStatus.fromRaw(session.status)
         }
+    }
+
+    /**
+     * Resolves the clean non-AD WhatsApp JID of the linked device (e.g. 628xxx@s.whatsapp.net).
+     */
+    fun resolveSelfJid(): String {
+        val s = _selfJid.value.trim()
+        if (s.isNotBlank()) return s
+        return stripDeviceSuffix(_connectedJid.value)
+    }
+
+    /**
+     * Polls /health and automatically opens the /api/v1/events WebSocket whenever the backend
+     * is running (crucial after app relaunch when Go auto-restores an existing SQLite session).
+     */
+    suspend fun ensureConnectedAndStreaming(): Boolean = withContext(Dispatchers.IO) {
+        val baseUrl = resolveActiveBaseUrl()
+        if (!SecurityUtils.isValidBackendUrl(baseUrl).first) return@withContext false
+        if (!wsActive && !manualDisconnect) {
+            openEventSocket(baseUrl)
+        }
+        val res = healthCheck(baseUrl)
+        if (!res.ok) return@withContext false
+        val json = res.data ?: return@withContext false
+        val connected = json.optBoolean("connected", false)
+        val jid = json.optString("jid").trim()
+        val self = json.optString("selfJid").trim().ifBlank { stripDeviceSuffix(jid) }
+
+        if (connected && jid.isNotBlank()) {
+            _connectedJid.value = jid
+            _selfJid.value = self
+            _status.value = ConnectionStatus.CONNECTED
+            _lastError.value = null
+            repo.updateSession(
+                jid = jid,
+                backendUrl = baseUrl,
+                status = ConnectionStatus.CONNECTED,
+                lastConnectedAt = System.currentTimeMillis(),
+                lastError = ""
+            )
+            syncConfigToBackend()
+            if (!wsActive) openEventSocket(baseUrl)
+            repo.log("INFO", "Connection", "Sesi aktif dipulihkan & event stream aktif ($self).")
+            return@withContext true
+        }
+        false
     }
 
     /**
@@ -164,10 +220,12 @@ class WhatsAppBackendClient(
                 val code = json.optString("pairingCode").trim()
                 val alreadyConnected = json.optBoolean("connected", false)
                 val jid = json.optString("jid").trim()
+                val self = json.optString("selfJid").trim().ifBlank { stripDeviceSuffix(jid) }
 
                 if (alreadyConnected && jid.isNotBlank()) {
                     _status.value = ConnectionStatus.CONNECTED
                     _connectedJid.value = jid
+                    _selfJid.value = self
                     repo.updateSession(
                         jid = jid,
                         status = ConnectionStatus.CONNECTED,
@@ -175,6 +233,7 @@ class WhatsAppBackendClient(
                         lastError = ""
                     )
                     openEventSocket(baseUrl)
+                    syncConfigToBackend()
                     repo.log("INFO", "Connection", "Sesi WhatsApp aktif dipulihkan.")
                     return@withContext BackendResult(true, "Sudah terhubung ke WhatsApp.", json)
                 }
@@ -214,8 +273,7 @@ class WhatsAppBackendClient(
 
     suspend fun reconnect(): BackendResult = withContext(Dispatchers.IO) {
         manualDisconnect = false
-        val session = repo.getSession()
-        val baseUrl = session.backendUrl.trim().trimEnd('/')
+        val baseUrl = resolveActiveBaseUrl()
         val (urlOk, urlErr) = SecurityUtils.isValidBackendUrl(baseUrl)
         if (!urlOk) {
             val msg = urlErr ?: "URL backend belum dikonfigurasi."
@@ -242,7 +300,9 @@ class WhatsAppBackendClient(
                 val connected = json.optBoolean("connected", false)
                 if (connected) {
                     val jid = json.optString("jid")
+                    val self = json.optString("selfJid").trim().ifBlank { stripDeviceSuffix(jid) }
                     _connectedJid.value = jid
+                    _selfJid.value = self
                     _status.value = ConnectionStatus.CONNECTED
                     repo.updateSession(
                         jid = jid,
@@ -250,6 +310,7 @@ class WhatsAppBackendClient(
                         lastConnectedAt = System.currentTimeMillis(),
                         lastError = ""
                     )
+                    syncConfigToBackend()
                 }
                 BackendResult(true, if (connected) "Berhasil reconnect ke WhatsApp." else "Reconnect diproses, menunggu status socket.", json)
             }
@@ -265,9 +326,10 @@ class WhatsAppBackendClient(
     suspend fun disconnect(): BackendResult = withContext(Dispatchers.IO) {
         manualDisconnect = true
         reconnectJob?.cancel()
+        wsActive = false
         webSocket?.close(1000, "Manual disconnect")
         webSocket = null
-        val baseUrl = repo.getSession().backendUrl.trim().trimEnd('/')
+        val baseUrl = resolveActiveBaseUrl()
         if (SecurityUtils.isValidBackendUrl(baseUrl).first) {
             try {
                 val req = authorizedRequestBuilder("$baseUrl/api/v1/disconnect")
@@ -275,7 +337,6 @@ class WhatsAppBackendClient(
                     .build()
                 httpClient.newCall(req).execute().close()
             } catch (_: Exception) {
-                // Local disconnect still succeeds even if backend already stopped.
             }
         }
         _status.value = ConnectionStatus.DISCONNECTED
@@ -288,10 +349,76 @@ class WhatsAppBackendClient(
 
     suspend fun sendTextMessage(chatJid: String, text: String, quotedId: String? = null): BackendResult =
         postBackendJson("/api/v1/send/text", JSONObject().apply {
-            put("chatJid", chatJid)
+            put("chatJid", normalizeTargetJid(chatJid))
             put("text", text)
             if (!quotedId.isNullOrBlank()) put("quotedId", quotedId)
         })
+
+    suspend fun sendStickerFile(
+        chatJid: String,
+        webpFile: File,
+        isAnimated: Boolean = false,
+        quotedId: String? = null
+    ): BackendResult = withContext(Dispatchers.IO) {
+        if (!webpFile.exists() || webpFile.length() == 0L) {
+            return@withContext BackendResult(false, "File stiker WebP tidak ditemukan.")
+        }
+        val b64 = Base64.encodeToString(webpFile.readBytes(), Base64.NO_WRAP)
+        postBackendJson("/api/v1/send/sticker", JSONObject().apply {
+            put("chatJid", normalizeTargetJid(chatJid))
+            put("webpBase64", b64)
+            put("isAnimated", isAnimated)
+            if (!quotedId.isNullOrBlank()) put("quotedId", quotedId)
+        })
+    }
+
+    suspend fun sendMediaFile(
+        chatJid: String,
+        file: File,
+        mimeType: String,
+        caption: String = "",
+        fileName: String = file.name,
+        quotedId: String? = null
+    ): BackendResult = withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() == 0L) {
+            return@withContext BackendResult(false, "File media tidak ditemukan.")
+        }
+        if (file.length() > 16L * 1024L * 1024L) {
+            return@withContext BackendResult(false, "Ukuran media melebihi batas kirim 16 MB.")
+        }
+        val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+        postBackendJson("/api/v1/send/media", JSONObject().apply {
+            put("chatJid", normalizeTargetJid(chatJid))
+            put("mimeType", mimeType)
+            put("base64", b64)
+            put("caption", caption)
+            put("fileName", fileName)
+            if (!quotedId.isNullOrBlank()) put("quotedId", quotedId)
+        })
+    }
+
+    suspend fun downloadCachedMedia(mediaId: String, destFile: File): Boolean = withContext(Dispatchers.IO) {
+        if (mediaId.isBlank()) return@withContext false
+        val baseUrl = resolveActiveBaseUrl()
+        if (!SecurityUtils.isValidBackendUrl(baseUrl).first) return@withContext false
+        val req = authorizedRequestBuilder("$baseUrl/api/v1/media/$mediaId").get().build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                val body = resp.body ?: return@withContext false
+                destFile.parentFile?.mkdirs()
+                body.byteStream().use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        input.copyTo(output, bufferSize = 16 * 1024)
+                    }
+                }
+                destFile.exists() && destFile.length() > 0L
+            }
+        } catch (e: Exception) {
+            repo.log("ERROR", "MediaBridge", "Gagal mengunduh media cache $mediaId: ${e.message}")
+            false
+        }
+    }
 
     suspend fun performGroupAction(action: String, groupJid: String, targets: List<String>, value: String = ""): BackendResult =
         postBackendJson("/api/v1/group/action", JSONObject().apply {
@@ -336,8 +463,16 @@ class WhatsAppBackendClient(
             put("prefix", s.prefix)
             put("allowSelfChatCommands", s.allowSelfChatCommands)
             put("antiDeleteEnabled", s.antiDeleteEnabled)
+            put("antiDeletePrivate", s.antiDeletePrivate)
+            put("antiDeleteGroup", s.antiDeleteGroup)
+            put("antiDeleteSaveMedia", s.antiDeleteSaveMedia)
+            put("antiDeleteTargetJid", s.antiDeleteTargetJid)
             put("viewOnceEnabled", s.viewOnceEnabled)
             put("autoPeekViewOnce", s.autoPeekViewOnce)
+            put("viewOnceNotify", s.viewOnceNotify)
+            put("viewOnceSaveMedia", s.viewOnceSaveMedia)
+            put("viewOnceMaxSizeMb", s.viewOnceMaxSizeMb)
+            put("viewOnceTargetJid", s.viewOnceTargetJid)
             put("stickerEnabled", s.stickerEnabled)
             put("autoSticker", s.autoSticker)
             put("downloaderEnabled", s.downloaderEnabled)
@@ -350,6 +485,23 @@ class WhatsAppBackendClient(
             put("stickerWebpQuality", s.stickerWebpQuality)
             put("stickerIncludeAudioOpus", s.stickerIncludeAudioOpus)
         })
+    }
+
+    private fun normalizeTargetJid(raw: String): String {
+        val t = raw.trim()
+        if (t.isBlank() || t.equals("self", ignoreCase = true)) return "self"
+        if (t.contains("@")) return t
+        val check = SecurityUtils.validateAndNormalizePhone(t)
+        return if (check.isValid) "${check.normalizedDigits}@s.whatsapp.net" else t
+    }
+
+    private fun stripDeviceSuffix(jid: String): String {
+        val trimmed = jid.trim()
+        if (trimmed.isBlank()) return ""
+        val parts = trimmed.split("@")
+        if (parts.size != 2) return trimmed
+        val user = parts[0].substringBefore(":")
+        return "$user@${parts[1]}"
     }
 
     private suspend fun resolveActiveBaseUrl(): String {
@@ -383,6 +535,7 @@ class WhatsAppBackendClient(
     }
 
     private fun openEventSocket(baseUrl: String) {
+        wsActive = false
         webSocket?.close(1000, "Replacing socket")
         val wsUrl = baseUrl
             .replaceFirst("https://", "wss://")
@@ -391,6 +544,7 @@ class WhatsAppBackendClient(
         val req = authorizedRequestBuilder(wsUrl).build()
         webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                wsActive = true
                 reconnectAttempt = 0
                 scope.launch { repo.log("INFO", "Connection", "WebSocket event stream aktif.") }
             }
@@ -400,6 +554,7 @@ class WhatsAppBackendClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                wsActive = false
                 scope.launch {
                     val msg = t.message ?: "Koneksi WebSocket terputus"
                     _lastError.value = msg
@@ -412,6 +567,7 @@ class WhatsAppBackendClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                wsActive = false
                 if (!manualDisconnect && code != 1000) {
                     scope.launch { scheduleAutoReconnect() }
                 }
@@ -433,24 +589,41 @@ class WhatsAppBackendClient(
                     text = json.optString("text"),
                     caption = json.optString("caption"),
                     quotedText = json.optString("quotedText"),
+                    quotedMessageId = json.optString("quotedMessageId"),
+                    quotedMessageType = json.optString("quotedMessageType"),
+                    quotedMediaId = json.optString("quotedMediaId"),
+                    quotedMimeType = json.optString("quotedMimeType"),
+                    mediaId = json.optString("mediaId"),
+                    mimeType = json.optString("mimeType"),
                     isGroup = json.optBoolean("isGroup", false),
                     isViewOnce = json.optBoolean("isViewOnce", false),
                     isFromMe = json.optBoolean("isFromMe", false),
                     isFromBotAdmin = json.optBoolean("isFromBotAdmin", false),
                     isSenderAdmin = json.optBoolean("isSenderAdmin", false),
+                    alreadyForwarded = json.optBoolean("alreadyForwarded", false),
                     mediaSizeBytes = json.optLong("mediaSizeBytes", 0L),
                     mediaAvailable = json.optBoolean("mediaAvailable", false),
                     rawStatus = json.optString("status"),
                     pairingCode = json.optString("pairingCode"),
                     jid = json.optString("jid"),
+                    selfJid = json.optString("selfJid"),
                     reason = json.optString("reason"),
                     timestamp = json.optLong("timestamp", System.currentTimeMillis())
                 )
+
+                if (event.selfJid.isNotBlank()) {
+                    _selfJid.value = event.selfJid
+                }
 
                 when (event.type) {
                     "pair_success", "connected" -> {
                         _status.value = ConnectionStatus.CONNECTED
                         _connectedJid.value = event.jid
+                        if (event.selfJid.isNotBlank()) {
+                            _selfJid.value = event.selfJid
+                        } else if (event.jid.isNotBlank()) {
+                            _selfJid.value = stripDeviceSuffix(event.jid)
+                        }
                         _pairingCode.value = ""
                         _lastError.value = null
                         repo.updateSession(
@@ -460,6 +633,7 @@ class WhatsAppBackendClient(
                             lastConnectedAt = System.currentTimeMillis(),
                             lastError = ""
                         )
+                        syncConfigToBackend()
                         repo.log("INFO", "Connection", "WhatsApp Connected (${SecurityUtils.sanitizeLog(event.jid)})")
                     }
                     "disconnected" -> {
@@ -509,6 +683,7 @@ class WhatsAppBackendClient(
 
     fun shutdown() {
         manualDisconnect = true
+        wsActive = false
         reconnectJob?.cancel()
         webSocket?.close(1000, "App shutdown")
         scope.cancel()

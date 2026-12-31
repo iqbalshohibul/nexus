@@ -3,9 +3,11 @@ package com.example.engine.core
 import com.example.data.model.CommandCatalog
 import com.example.data.repository.NexusRepository
 import com.example.engine.features.*
+import com.example.engine.media.MediaProcessingEngine
 import com.example.engine.media.StickerEngine
 import com.example.security.SlidingWindowRateLimiter
 import kotlinx.coroutines.flow.first
+import java.io.File
 
 data class CommandExecutionResult(
     val handled: Boolean,
@@ -16,8 +18,9 @@ data class CommandExecutionResult(
 )
 
 /**
- * Modular Command Router executing real handlers with permission checks,
- * rate limiting, module switch enforcement, error handling, and Room stats logging.
+ * Modular Command Router executing real handlers including live WhatsApp WebP sticker
+ * conversion & sending, Anti-Delete recovery, ViewOnce forwarding status, Downloader,
+ * Group Moderation, and Gemini AI replies.
  */
 class CommandRouter(
     private val repo: NexusRepository,
@@ -26,6 +29,7 @@ class CommandRouter(
     private val antiDelete: AntiDeleteEngine,
     private val viewOnce: ViewOnceEngine,
     private val stickerEngine: StickerEngine,
+    private val mediaEngine: MediaProcessingEngine,
     private val downloader: DownloaderEngine,
     private val groupEngine: GroupManagementEngine,
     private val aiEngine: AiEngine
@@ -38,7 +42,7 @@ class CommandRouter(
 
         when (event.type) {
             "revoke" -> {
-                val res = antiDelete.handleRevokeEvent(event.messageId)
+                val res = antiDelete.handleRevokeEvent(event)
                 return CommandExecutionResult(true, true, "revoke", res)
             }
             "view_once" -> {
@@ -79,17 +83,10 @@ class CommandRouter(
                 if (!content.startsWith(settings.prefix)) {
                     // Auto-sticker trigger for incoming media when enabled
                     if (settings.stickerEnabled && settings.autoSticker && !event.isFromMe &&
-                        event.messageType in setOf("IMAGE", "VIDEO")
+                        event.messageType in setOf("IMAGE", "VIDEO") && event.mediaId.isNotBlank()
                     ) {
-                        repo.log("INFO", "StickerEngine", "Auto-Sticker dipicu untuk ${event.messageType} (${event.messageId}).")
-                        if (event.chatJid.isNotBlank() && event.chatJid != "local_console") {
-                            backend.sendTextMessage(
-                                event.chatJid,
-                                "Auto-Sticker mendeteksi ${event.messageType}. Gunakan Sticker Lab / ${settings.prefix}s untuk hasil kustom (${settings.stickerMaxFps}fps, Q${settings.stickerWebpQuality}).",
-                                event.messageId
-                            )
-                        }
-                        return CommandExecutionResult(true, true, "auto_sticker", "Auto-Sticker dipicu.")
+                        val (ok, reply) = handleMediaStickerCommand("sticker", "", event, settings, alreadySentReply = true)
+                        return CommandExecutionResult(true, ok, "auto_sticker", reply)
                     }
                     return null
                 }
@@ -103,7 +100,8 @@ class CommandRouter(
         val prefixes = listOf(
             "[ANTI-DELETE]", "[VIEWONCE]", "[MODERATION]",
             "*NEXUS WHATSAPP BOT*", "Pong! Latensi", "Status WA:",
-            "Auto-Sticker mendeteksi", "Uptime bot:", "Bot: ON", "Bot: OFF"
+            "Auto-Sticker", "Uptime bot:", "Bot: ON", "Bot: OFF",
+            "Sticker dikirim", "Gagal membuat stiker"
         )
         return prefixes.any { text.startsWith(it) }
     }
@@ -142,25 +140,29 @@ class CommandRouter(
             return recordAndReturn(def.name, def.category, false, start, moduleDisabledMsg)
         }
 
+        var mediaAlreadySent = false
         val (ok, reply) = try {
-            executeHandler(def.name, args, event, settings)
+            val res = executeHandler(def.name, args, event, settings)
+            mediaAlreadySent = res.third
+            res.first to res.second
         } catch (e: Exception) {
             repo.log("ERROR", "CommandRouter", "Error command .${def.name}: ${e.message}")
             false to "Gagal menjalankan .${def.name}: ${e.message}"
         }
 
-        if (ok && event.chatJid.isNotBlank() && event.chatJid != "local_console") {
+        if (!mediaAlreadySent && event.chatJid.isNotBlank() && event.chatJid != "local_console") {
             backend.sendTextMessage(event.chatJid, reply, event.messageId)
         }
         return recordAndReturn(def.name, def.category, ok, start, reply)
     }
 
+    // Triple<success, replyText, alreadySentToWhatsApp>
     private suspend fun executeHandler(
         name: String,
         args: String,
         event: IncomingWaEvent,
         settings: com.example.data.model.BotSettings
-    ): Pair<Boolean, String> {
+    ): Triple<Boolean, String, Boolean> {
         return when (name) {
             "menu", "help" -> {
                 val grouped = CommandCatalog.all.groupBy { it.category }
@@ -173,16 +175,16 @@ class CommandRouter(
                         append("\n\n")
                     }
                 }.trim()
-                true to text
+                Triple(true, text, false)
             }
             "ping" -> {
                 val ms = (System.currentTimeMillis() - event.timestamp).coerceAtLeast(1L)
-                true to "Pong! Latensi dispatcher: ${ms}ms"
+                Triple(true, "Pong! Latensi dispatcher: ${ms}ms", false)
             }
             "alive", "status" -> {
                 val t = dispatcher.telemetry.value
                 val st = backend.status.value.label
-                true to buildString {
+                val text = buildString {
                     append("Status WA: $st\n")
                     append("Uptime: ${formatDuration(t.uptimeMs)}\n")
                     append("RAM: ${t.usedRamMb}/${t.maxRamMb} MB\n")
@@ -190,9 +192,10 @@ class CommandRouter(
                     append("Worker Media: ${t.activeMediaWorkers}/${t.mediaWorkersTotal} (Q:${t.mediaQueueDepth})\n")
                     append("Pesan diproses: ${t.messagesProcessed}")
                 }
+                Triple(true, text, false)
             }
-            "uptime" -> true to "Uptime bot: ${formatDuration(dispatcher.telemetry.value.uptimeMs)}"
-            "settings" -> true to buildString {
+            "uptime" -> Triple(true, "Uptime bot: ${formatDuration(dispatcher.telemetry.value.uptimeMs)}", false)
+            "settings" -> Triple(true, buildString {
                 append("Bot: ${if (settings.botEnabled) "ON" else "OFF"} | Prefix: ${settings.prefix}\n")
                 append("Sticker: ${onOff(settings.stickerEnabled)} (target ${settings.stickerTargetKb}KB)\n")
                 append("Anti-Delete: ${onOff(settings.antiDeleteEnabled)}\n")
@@ -200,64 +203,80 @@ class CommandRouter(
                 append("Downloader: ${onOff(settings.downloaderEnabled)}\n")
                 append("Group Mod: ${onOff(settings.groupEnabled)}\n")
                 append("AI: ${onOff(settings.aiEnabled)} (${settings.aiProvider})")
-            }
+            }, false)
             "owner" -> {
                 val owner = settings.ownerNumber.ifBlank { "Belum diatur di Pengaturan Fitur" }
-                true to "Owner NEXUS Bot: $owner"
+                Triple(true, "Owner NEXUS Bot: $owner", false)
             }
             "lurk", "ghost" -> {
                 val count = repo.deletedMessagesCountFlow.first()
                 val latest = repo.deletedMessagesFlow.first().firstOrNull()
                 if (latest == null) {
-                    true to "Belum ada pesan terhapus yang tercatat (total: $count)."
+                    Triple(true, "Belum ada pesan terhapus yang tercatat (total: $count).", false)
                 } else {
-                    true to "Total terhapus: $count\nTerakhir: [${latest.messageType}] ${latest.senderName} - ${latest.textContent.ifBlank { latest.caption.ifBlank { "(media)" } }}"
+                    Triple(true, "Total terhapus: $count\nTerakhir: [${latest.messageType}] ${latest.senderName} - ${latest.textContent.ifBlank { latest.caption.ifBlank { "(media)" } }}", false)
                 }
             }
             "peek" -> {
-                val count = repo.viewOnceFlow.first().size
-                true to "Event ViewOnce tercatat: $count. Konten hanya diproses bila tersedia secara sah."
+                val records = repo.viewOnceFlow.first()
+                val latest = records.firstOrNull()
+                val msg = if (latest == null) {
+                    "Belum ada event ViewOnce tercatat. Saat pesan sekali lihat masuk, media akan otomatis dikirim ke nomor WA tertaut."
+                } else {
+                    "Event ViewOnce tercatat: ${records.size}\nTerakhir: [${latest.mediaType}] ${latest.senderName} (${latest.status})\n${latest.note}"
+                }
+                Triple(true, msg, false)
             }
             "ttp", "attp" -> {
-                if (args.isBlank()) return false to "Gunakan: ${settings.prefix}ttp <teks>"
+                if (args.isBlank()) return Triple(false, "Gunakan: ${settings.prefix}ttp <teks>", false)
                 val res = stickerEngine.createTextSticker(args)
-                if (res.success) {
-                    true to "Sticker teks dibuat (${res.webpSizeBytes / 1024} KB, ${res.appliedDimension}x${res.appliedDimension} WebP)."
-                } else {
-                    false to (res.error ?: "Gagal membuat sticker teks.")
+                if (!res.success || res.webpPath == null) {
+                    return Triple(false, res.error ?: "Gagal membuat sticker teks.", false)
                 }
+                if (event.chatJid.isNotBlank() && event.chatJid != "local_console") {
+                    val sent = backend.sendStickerFile(event.chatJid, File(res.webpPath), isAnimated = false, quotedId = event.messageId)
+                    if (sent.ok) {
+                        return Triple(true, "Sticker teks dikirim (${res.webpSizeBytes / 1024} KB WebP).", true)
+                    }
+                    return Triple(false, "Sticker dibuat, gagal kirim ke WA: ${sent.message}", false)
+                }
+                Triple(true, "Sticker teks dibuat (${res.webpSizeBytes / 1024} KB, ${res.appliedDimension}x${res.appliedDimension} WebP).", false)
             }
-            "sticker", "scrop", "circle", "meme", "toimg", "tovideo", "take" -> {
-                false to "Untuk memproses media via WhatsApp, pastikan backend Go whatsmeow terhubung (${backend.status.value.label}), atau gunakan Sticker Lab langsung di aplikasi Android."
+            "sticker", "scrop", "circle", "meme", "toimg" -> {
+                val (ok, msg) = handleMediaStickerCommand(name, args, event, settings, alreadySentReply = false)
+                Triple(ok, msg, ok && event.chatJid != "local_console")
+            }
+            "tovideo", "take" -> {
+                Triple(false, "Untuk .$name, gunakan Sticker Lab di aplikasi Android NEXUS untuk hasil optimal.", false)
             }
             "dl", "play", "ytv", "tiktok", "instagram", "facebook", "twitter", "reddit", "pinterest" -> {
-                if (args.isBlank()) return false to "Gunakan: ${settings.prefix}$name <url>"
+                if (args.isBlank()) return Triple(false, "Gunakan: ${settings.prefix}$name <url>", false)
                 val outcome = downloader.download(args, audioOnly = name == "play")
-                outcome.success to outcome.message
+                Triple(outcome.success, outcome.message, false)
             }
             "ai", "gemini", "chat", "tr" -> {
                 val prompt = if (name == "tr") "Terjemahkan teks berikut secara natural: $args" else args
                 val res = aiEngine.ask(event.chatJid.ifBlank { "local_console" }, prompt, forceProvider = if (name == "gemini") "GEMINI" else null)
-                res.success to res.text
+                Triple(res.success, res.text, false)
             }
             "resetai" -> {
                 aiEngine.resetMemory(event.chatJid.ifBlank { "local_console" })
-                true to "Memori percakapan AI di chat ini telah direset."
+                Triple(true, "Memori percakapan AI di chat ini telah direset.", false)
             }
             "ocr", "tts", "pdf", "qr", "barcode" -> {
-                false to "Perintah .$name memerlukan input media/backend aktif atau diproses melalui aplikasi Android NEXUS."
+                Triple(false, "Perintah .$name diproses melalui aplikasi Android NEXUS.", false)
             }
             "group" -> {
                 val rule = repo.getGroupRule(event.chatJid)
                 if (rule == null) {
-                    true to "Belum ada aturan khusus tersimpan untuk grup ini."
+                    Triple(true, "Belum ada aturan khusus tersimpan untuk grup ini.", false)
                 } else {
-                    true to "Grup: ${rule.groupName}\nAnti-Link: ${onOff(rule.antiLink)}\nAnti-Spam: ${onOff(rule.antiSpam)}\nWelcome: ${onOff(rule.welcomeEnabled)}"
+                    Triple(true, "Grup: ${rule.groupName}\nAnti-Link: ${onOff(rule.antiLink)}\nAnti-Spam: ${onOff(rule.antiSpam)}\nWelcome: ${onOff(rule.welcomeEnabled)}", false)
                 }
             }
             "welcome", "goodbye", "antilink", "antispam" -> {
-                if (!event.isGroup) return false to "Perintah ini hanya berlaku di dalam grup."
-                if (!event.isSenderAdmin) return false to "Hanya Admin Grup yang dapat mengubah aturan grup."
+                if (!event.isGroup) return Triple(false, "Perintah ini hanya berlaku di dalam grup.", false)
+                if (!event.isSenderAdmin) return Triple(false, "Hanya Admin Grup yang dapat mengubah aturan grup.", false)
                 val enable = args.lowercase().startsWith("on")
                 val existing = repo.getGroupRule(event.chatJid) ?: com.example.data.local.GroupRuleEntity(event.chatJid, "Grup WhatsApp")
                 val updated = when (name) {
@@ -267,13 +286,13 @@ class CommandRouter(
                     else -> existing.copy(antiSpam = enable)
                 }
                 groupEngine.upsertRule(updated)
-                true to "Aturan $name diatur ke ${onOff(enable)}."
+                Triple(true, "Aturan $name diatur ke ${onOff(enable)}.", false)
             }
             "tagall", "hidetag", "mute", "unmute", "kick", "add", "promote", "demote", "open", "close", "setname", "setdesc" -> {
                 val targets = if (args.isNotBlank() && name in setOf("kick", "add", "promote", "demote", "mute", "unmute")) {
                     args.split(Regex("\\s+")).filter { it.isNotBlank() }
                 } else emptyList()
-                groupEngine.executeAdminAction(
+                val (ok, msg) = groupEngine.executeAdminAction(
                     action = name,
                     groupJid = event.chatJid,
                     targets = targets,
@@ -281,8 +300,121 @@ class CommandRouter(
                     isBotAdmin = event.isFromBotAdmin,
                     isCallerAdmin = event.isSenderAdmin
                 )
+                Triple(ok, msg, false)
             }
-            else -> false to "Handler untuk .$name belum dikonfigurasi."
+            else -> Triple(false, "Handler untuk .$name belum dikonfigurasi.", false)
+        }
+    }
+
+    private suspend fun handleMediaStickerCommand(
+        cmd: String,
+        args: String,
+        event: IncomingWaEvent,
+        settings: com.example.data.model.BotSettings,
+        alreadySentReply: Boolean
+    ): Pair<Boolean, String> {
+        if (event.chatJid == "local_console") {
+            return false to "Perintah .$cmd memerlukan gambar/video di WhatsApp (atau gunakan Sticker Lab di aplikasi)."
+        }
+
+        // Prefer directly attached media; otherwise use quoted message media
+        val mediaId = event.mediaId.ifBlank { event.quotedMediaId }
+        val mediaType = if (event.mediaId.isNotBlank()) event.messageType else event.quotedMessageType
+        val mime = if (event.mediaId.isNotBlank()) event.mimeType else event.quotedMimeType
+
+        if (mediaId.isBlank()) {
+            return false to "Kirim foto/video dengan caption ${settings.prefix}$cmd, atau reply foto/video/stiker lalu ketik ${settings.prefix}$cmd."
+        }
+
+        val ext = when {
+            mime.contains("webp", true) || mediaType == "STICKER" -> "webp"
+            mime.contains("mp4", true) || mediaType == "VIDEO" -> "mp4"
+            mime.contains("png", true) -> "png"
+            else -> "jpg"
+        }
+
+        val inputFile = mediaEngine.createTempFile("wa_in", ext)
+        var outWebp: File? = null
+        var outPng: File? = null
+        try {
+            val okDownload = backend.downloadCachedMedia(mediaId, inputFile)
+            if (!okDownload) {
+                return false to "Gagal mengambil media dari backend cache. Kirim ulang media lalu coba lagi."
+            }
+
+            if (cmd == "toimg") {
+                if (mediaType != "STICKER" && !mime.contains("webp", true)) {
+                    return false to "Reply stiker WebP untuk menggunakan ${settings.prefix}toimg."
+                }
+                val png = stickerEngine.convertStickerToPng(inputFile)
+                outPng = png
+                val sent = backend.sendMediaFile(
+                    chatJid = event.chatJid,
+                    file = png,
+                    mimeType = "image/png",
+                    caption = "Konversi stiker ke gambar.",
+                    fileName = "sticker.png",
+                    quotedId = event.messageId
+                )
+                return if (sent.ok) {
+                    true to "PNG dikirim."
+                } else {
+                    false to "Gagal mengirim PNG: ${sent.message}"
+                }
+            }
+
+            val result = when {
+                mediaType == "VIDEO" || ext == "mp4" -> {
+                    val mode = args.uppercase().takeIf { it in setOf("AUTO", "MUTE", "AUDIO", "MP4", "SPLIT", "QUALITY") }
+                        ?: settings.stickerOutputMode
+                    stickerEngine.createAnimatedStickerFromVideo(inputFile, mode = mode)
+                }
+                cmd == "meme" -> {
+                    val parts = args.split("|", limit = 2)
+                    val top = parts.getOrElse(0) { "" }
+                    val bottom = parts.getOrElse(1) { "" }
+                    stickerEngine.createMemeSticker(inputFile, top, bottom)
+                }
+                cmd == "circle" -> stickerEngine.createStaticSticker(inputFile, circleCrop = true, centerCrop = true)
+                cmd == "scrop" -> stickerEngine.createStaticSticker(inputFile, circleCrop = false, centerCrop = true)
+                else -> stickerEngine.createStaticSticker(inputFile, circleCrop = false, centerCrop = true)
+            }
+
+            if (!result.success || result.webpPath == null) {
+                return false to "Gagal membuat stiker: ${result.error ?: "Encoding error"}"
+            }
+
+            outWebp = File(result.webpPath)
+            val sent = backend.sendStickerFile(
+                chatJid = event.chatJid,
+                webpFile = outWebp,
+                isAnimated = result.isAnimated,
+                quotedId = event.messageId
+            )
+            if (!sent.ok) {
+                return false to "Stiker selesai dibuat, tetapi gagal kirim ke WA: ${sent.message}"
+            }
+
+            // Optional companion MP4 when video has audio and mode demands it
+            if (result.mp4Path != null && File(result.mp4Path).exists() && !alreadySentReply) {
+                val mp4File = File(result.mp4Path)
+                backend.sendMediaFile(
+                    chatJid = event.chatJid,
+                    file = mp4File,
+                    mimeType = "video/mp4",
+                    caption = "Audio MP4 pendamping",
+                    fileName = "sticker_audio.mp4",
+                    quotedId = event.messageId
+                )
+                mp4File.delete()
+            }
+
+            repo.log("INFO", "StickerEngine", "Stiker .$cmd dikirim (${result.webpSizeBytes / 1024}KB, animated=${result.isAnimated}).")
+            return true to "Sticker dikirim (${result.webpSizeBytes / 1024} KB)."
+        } finally {
+            inputFile.delete()
+            outWebp?.delete()
+            outPng?.delete()
         }
     }
 

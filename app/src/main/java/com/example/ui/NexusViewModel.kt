@@ -1,7 +1,12 @@
 package com.example.ui
 
+import android.app.ActivityManager
 import android.app.Application
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.NexusApp
@@ -9,10 +14,17 @@ import com.example.data.local.*
 import com.example.data.model.*
 import com.example.engine.core.IncomingWaEvent
 import com.example.security.SecureKeyStore
+import com.example.security.SecurityUtils
+import com.example.security.getAppCheckDebugToken
+import com.example.security.getAppCheckModeSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class ActionBanner(
     val text: String,
@@ -40,11 +52,13 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
     val connectionStatus: StateFlow<ConnectionStatus> = backend.status
     val pairingCode: StateFlow<String> = backend.pairingCode
     val connectedJid: StateFlow<String> = backend.connectedJid
+    val selfJid: StateFlow<String> = backend.selfJid
     val lastConnectionError: StateFlow<String?> = backend.lastError
 
     val embeddedStatus: StateFlow<EmbeddedProcessStatus> = embedded.status
     val embeddedError: StateFlow<String?> = embedded.lastError
     val embeddedRestartCount: StateFlow<Int> = embedded.restartCount
+    val goMemLimitMb: StateFlow<Int> = embedded.goMemLimitMb
     fun isEmbeddedBinaryBundled(): Boolean = embedded.isBinaryBundled()
 
     val telemetry: StateFlow<WorkerTelemetry> = dispatcher.telemetry
@@ -81,6 +95,9 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
     private val _stickerBusy = MutableStateFlow(false)
     val stickerBusy: StateFlow<Boolean> = _stickerBusy.asStateFlow()
 
+    private val _stickerSending = MutableStateFlow(false)
+    val stickerSending: StateFlow<Boolean> = _stickerSending.asStateFlow()
+
     private val _stickerResult = MutableStateFlow<StickerJobResult?>(null)
     val stickerResult: StateFlow<StickerJobResult?> = _stickerResult.asStateFlow()
 
@@ -115,10 +132,28 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         _banner.value = null
     }
 
+    fun getAppCheckMode(): String = getAppCheckModeSummary(getApplication())
+
+    fun getCurrentAppCheckDebugToken(): String? = getAppCheckDebugToken(getApplication())
+
+    fun getDeviceHeadroomSummary(): String {
+        val rt = Runtime.getRuntime()
+        val maxHeapMb = rt.maxMemory() / (1024L * 1024L)
+        val cores = rt.availableProcessors()
+        val totalDeviceRamMb = try {
+            val am = getApplication<Application>().getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            info.totalMem / (1024L * 1024L)
+        } catch (_: Exception) {
+            0L
+        }
+        return "Heap APK: ${maxHeapMb} MB (largeHeap ON) • RAM HP: ${totalDeviceRamMb} MB • CPU: $cores core • Go GOMEMLIMIT: ${goMemLimitMb.value} MiB"
+    }
+
     fun updateSetting(key: String, value: Any) {
         viewModelScope.launch {
             repo.updateSetting(key, value.toString())
-            // Keep backend synced opportunistically when connected
             if (backend.status.value == ConnectionStatus.CONNECTED) {
                 backend.syncConfigToBackend()
             }
@@ -213,8 +248,10 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             repo.secureStore.putSecret(SecureKeyStore.KEY_GEMINI_API, key.trim())
             _hasGeminiKey.value = repo.secureStore.hasSecret(SecureKeyStore.KEY_GEMINI_API)
-            repo.log("SECURITY", "Vault", "Gemini API Key diperbarui (terenkripsi).")
-            _banner.value = ActionBanner("Gemini API Key disimpan terenkripsi di Keystore.")
+            repo.log("SECURITY", "Vault", if (key.isBlank()) "Gemini API Key dihapus." else "Gemini API Key disimpan terenkripsi.")
+            _banner.value = ActionBanner(
+                if (key.isBlank()) "Gemini API Key dihapus." else "Gemini API Key disimpan terenkripsi di Keystore."
+            )
         }
     }
 
@@ -291,6 +328,155 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 _stickerBusy.value = false
                 dispatcher.refreshTelemetry()
+            }
+        }
+    }
+
+    fun sendStickerToWhatsApp(result: StickerJobResult, targetRaw: String) {
+        val path = result.webpPath ?: run {
+            _banner.value = ActionBanner("File stiker WebP belum tersedia.", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            _stickerSending.value = true
+            try {
+                val target = if (targetRaw.isBlank() || targetRaw.equals("self", ignoreCase = true)) {
+                    backend.resolveSelfJid().ifBlank { "self" }
+                } else {
+                    targetRaw.trim()
+                }
+                val res = backend.sendStickerFile(target, File(path), isAnimated = result.isAnimated)
+                _banner.value = if (res.ok) {
+                    repo.log("INFO", "StickerLab", "Stiker dikirim ke $target (${result.webpSizeBytes / 1024} KB).")
+                    ActionBanner("Stiker berhasil dikirim ke ${if (target == "self") "WA Tertaut" else target}!")
+                } else {
+                    repo.log("ERROR", "StickerLab", "Gagal kirim stiker ke $target: ${res.message}")
+                    ActionBanner("Gagal kirim stiker: ${res.message}", isError = true)
+                }
+            } finally {
+                _stickerSending.value = false
+            }
+        }
+    }
+
+    fun sendMp4ToWhatsApp(result: StickerJobResult, targetRaw: String) {
+        val path = result.mp4Path ?: return
+        viewModelScope.launch {
+            _stickerSending.value = true
+            try {
+                val target = if (targetRaw.isBlank() || targetRaw.equals("self", ignoreCase = true)) {
+                    backend.resolveSelfJid().ifBlank { "self" }
+                } else {
+                    targetRaw.trim()
+                }
+                val res = backend.sendMediaFile(
+                    chatJid = target,
+                    file = File(path),
+                    mimeType = "video/mp4",
+                    caption = "Video MP4 bersuara dari Sticker Lab",
+                    fileName = "nexus_sticker_audio.mp4"
+                )
+                _banner.value = if (res.ok) {
+                    ActionBanner("MP4 bersuara dikirim ke $target!")
+                } else {
+                    ActionBanner("Gagal kirim MP4: ${res.message}", isError = true)
+                }
+            } finally {
+                _stickerSending.value = false
+            }
+        }
+    }
+
+    fun shareMediaFile(context: Context, filePath: String, mimeType: String, targetPackage: String? = null) {
+        try {
+            val file = File(filePath)
+            if (!file.exists()) {
+                _banner.value = ActionBanner("File tidak ditemukan untuk dibagikan.", isError = true)
+                return
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (!targetPackage.isNullOrBlank()) {
+                    setPackage(targetPackage)
+                }
+            }
+            context.startActivity(Intent.createChooser(intent, "Bagikan / Export Stiker"))
+        } catch (e: Exception) {
+            _banner.value = ActionBanner("Gagal membagikan file: ${e.message}", isError = true)
+        }
+    }
+
+    // Diagnostic Log Export (Download via SAF & Share via FileProvider)
+    private fun buildDiagnosticLogReport(errorsOnly: Boolean): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+        val logs = recentLogs.value.let { list ->
+            if (errorsOnly) list.filter { it.level == "ERROR" || it.level == "WARN" } else list
+        }
+        val t = telemetry.value
+        return buildString {
+            append("=== NEXUS WHATSAPP BOT DIAGNOSTIC LOG ===\n")
+            append("Generated: ${fmt.format(Date())}\n")
+            append("Filter: ${if (errorsOnly) "ERROR & WARN" else "SEMUA LOG"}\n")
+            append("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})\n")
+            append("${getDeviceHeadroomSummary()}\n")
+            append("WA Status: ${connectionStatus.value.label}\n")
+            append("Self JID: ${SecurityUtils.sanitizeLog(backend.resolveSelfJid())}\n")
+            append("Embedded Backend: ${embeddedStatus.value.label} (restarts=${embeddedRestartCount.value})\n")
+            append("RAM App: ${t.usedRamMb}/${t.maxRamMb} MB | CPU: ${"%.1f".format(t.cpuPercent)}% | Cache: ${t.cacheSizeBytes / 1024} KB\n")
+            append("App Check: ${getAppCheckMode()}\n")
+            append("Gemini Key Tersimpan: ${if (hasGeminiKey.value) "YA" else "TIDAK"}\n")
+            append("Total Entry Log: ${logs.size}\n")
+            append("-----------------------------------------\n\n")
+            if (logs.isEmpty()) {
+                append("(Tidak ada log yang cocok dengan filter ini)\n")
+            } else {
+                logs.forEach { log ->
+                    append("[${fmt.format(Date(log.timestamp))}] [${log.level}] [${log.module}] ${log.message}\n")
+                }
+            }
+        }
+    }
+
+    fun saveLogsToUri(uri: Uri, errorsOnly: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val report = buildDiagnosticLogReport(errorsOnly)
+                val app = getApplication<Application>()
+                app.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(report.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException("Tidak dapat membuka tujuan file.")
+                _banner.value = ActionBanner(
+                    if (errorsOnly) "Log error berhasil disimpan (.txt)." else "Semua log berhasil disimpan (.txt)."
+                )
+            } catch (e: Exception) {
+                _banner.value = ActionBanner("Gagal menyimpan log: ${e.message}", isError = true)
+            }
+        }
+    }
+
+    fun shareLogsFile(context: Context, errorsOnly: Boolean) {
+        viewModelScope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    val dir = File(context.filesDir, "exports").apply { mkdirs() }
+                    val tag = if (errorsOnly) "error_log" else "full_log"
+                    val out = File(dir, "nexus_${tag}_${System.currentTimeMillis()}.txt")
+                    out.writeText(buildDiagnosticLogReport(errorsOnly))
+                    out
+                }
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "NEXUS Bot Diagnostic Log")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "Kirim Log Diagnostik"))
+            } catch (e: Exception) {
+                _banner.value = ActionBanner("Gagal membagikan log: ${e.message}", isError = true)
             }
         }
     }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 func main() {
 	configureAndroidSafeDNS()
+	configureRuntimeTuning()
 
 	port := getenv("PORT", "8765")
 	addr := getenv("NEXUS_BIND_ADDR", "127.0.0.1:"+port)
@@ -36,11 +38,11 @@ func main() {
 	}
 	dbDSN := normalizeSQLiteDSN(rawDBPath)
 
-	log.Printf("Booting NEXUS WA Backend (addr=%s, db=%s, temp=%s, ffmpeg_env=%v, auth_configured=%v)",
-		addr, rawDBPath, tempDir, ffmpegPath != "", authToken != "")
+	log.Printf("Booting NEXUS WA Backend (addr=%s, db=%s, temp=%s, ffmpeg_env=%v, auth_configured=%v, gogc=%s, gomemlimit=%s)",
+		addr, rawDBPath, tempDir, ffmpegPath != "", authToken != "", os.Getenv("GOGC"), os.Getenv("GOMEMLIMIT"))
 
 	ctx := context.Background()
-	manager, err := wa.NewManager(ctx, dbDSN)
+	manager, err := wa.NewManager(ctx, dbDSN, tempDir)
 	if err != nil {
 		log.Fatalf("Failed to initialize whatsmeow manager: %v", err)
 	}
@@ -59,6 +61,7 @@ func main() {
 		Addr:              addr,
 		Handler:           server.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -80,6 +83,17 @@ func main() {
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
 	manager.Disconnect()
+}
+
+// configureRuntimeTuning keeps Go backend responsive yet memory-friendly on Android phones.
+func configureRuntimeTuning() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(60)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		// Default 256 MiB soft memory ceiling unless Android passes a dynamic limit
+		debug.SetMemoryLimit(256 * 1024 * 1024)
+	}
 }
 
 // configureAndroidSafeDNS ensures DNS resolution works inside an Android APK sandbox
