@@ -193,11 +193,18 @@ func (m *Manager) RequestPhonePairing(ctx context.Context, phone string) (string
 		if err := m.client.Connect(); err != nil {
 			return "", false, fmt.Errorf("socket connect failed: %w", err)
 		}
-		// Allow noise handshake & socket setup before invoking PairPhone
+		// Wait until websocket + noise handshake establishes connection before calling PairPhone
+		deadline := time.Now().Add(8 * time.Second)
+		for !m.client.IsConnected() && time.Now().Before(deadline) {
+			time.Sleep(200 * time.Millisecond)
+		}
 		time.Sleep(1500 * time.Millisecond)
 	}
 
-	code, err := m.client.PairPhone(ctx, digits, true, whatsmeow.PairClientChrome, "NEXUS Bot (Android)")
+	// WhatsApp strictly validates clientDisplayName as "Browser (OS)" from a whitelist.
+	// Custom names like "NEXUS Bot (Android)" are rejected with 400 bad-request.
+	log.Printf("Requesting PairPhone (digits_len=%d, client=Chrome (Linux))...", len(digits))
+	code, err := m.client.PairPhone(ctx, digits, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
 	if err != nil {
 		return "", false, fmt.Errorf("PairPhone failed: %w", err)
 	}
