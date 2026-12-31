@@ -624,13 +624,17 @@ func (m *Manager) SendSoundSticker(
 	stickerPayload = protowire.AppendTag(stickerPayload, 26, protowire.BytesType)
 	stickerPayload = protowire.AppendBytes(stickerPayload, audioBytes)
 
-	var innerWrap []byte
-	innerWrap = protowire.AppendTag(innerWrap, 26, protowire.BytesType)
-	innerWrap = protowire.AppendBytes(innerWrap, stickerPayload)
+	var innerMsg []byte
+	innerMsg = protowire.AppendTag(innerMsg, 26, protowire.BytesType)
+	innerMsg = protowire.AppendBytes(innerMsg, stickerPayload)
+
+	var futureProofWrap []byte
+	futureProofWrap = protowire.AppendTag(futureProofWrap, 1, protowire.BytesType)
+	futureProofWrap = protowire.AppendBytes(futureProofWrap, innerMsg)
 
 	var rawUnknown []byte
 	rawUnknown = protowire.AppendTag(rawUnknown, 134, protowire.BytesType)
-	rawUnknown = protowire.AppendBytes(rawUnknown, innerWrap)
+	rawUnknown = protowire.AppendBytes(rawUnknown, futureProofWrap)
 
 	msg := &waE2E.Message{}
 	msg.ProtoReflect().SetUnknown(protoreflect.RawFields(rawUnknown))
@@ -904,10 +908,6 @@ func unwrapMessage(root *waE2E.Message) (*waE2E.Message, bool) {
 		}
 		if eph := cur.GetEphemeralMessage(); eph != nil && eph.GetMessage() != nil {
 			cur = eph.GetMessage()
-			continue
-		}
-		if fp := cur.GetFutureProofMessage(); fp != nil && fp.GetMessage() != nil {
-			cur = fp.GetMessage()
 			continue
 		}
 		if ed := cur.GetEditedMessage(); ed != nil && ed.GetMessage() != nil {
@@ -1357,7 +1357,7 @@ func (m *Manager) handleUndecryptableMessage(v *events.UndecryptableMessage) {
 	if m.client.Store.ID != nil {
 		reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		reqMsg := m.client.BuildUnavailableMessageRequest(v.Info.Chat, v.Info.Sender, v.Info.ID)
-		_, err := m.client.SendMessage(reqCtx, m.client.Store.ID.ToJID(), reqMsg, whatsmeow.SendRequestExtra{Peer: true})
+		_, err := m.client.SendMessage(reqCtx, m.client.Store.ID.ToNonAD(), reqMsg, whatsmeow.SendRequestExtra{Peer: true})
 		cancel()
 		if err != nil {
 			log.Printf("WARN: PDO BuildUnavailableMessageRequest send failed (id=%s): %v", v.Info.ID, err)
