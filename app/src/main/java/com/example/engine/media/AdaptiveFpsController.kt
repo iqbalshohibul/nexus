@@ -186,4 +186,60 @@ object AdaptiveFpsController {
         val baseFrameBytes = 14_500.0
         return baseFrameBytes * areaScale * qualityScale * complexityFactor.coerceIn(0.6, 2.2)
     }
+
+    data class StickerPresetOption(
+        val id: String,
+        val label: String,
+        val maxDimension: Int,
+        val fps: Int,
+        val quality: Int,
+        val estimatedKb: Int,
+        val fits500Kb: Boolean,
+        val fits1Mb: Boolean,
+        val recommended: Boolean
+    )
+
+    /**
+     * Builds a Resolution x FPS options matrix (inspired by oktanon/stickers-audio)
+     * so users can choose crisp presets or stay under 500 KB / 1 MB limits.
+     */
+    fun buildOptionsMatrix(
+        meta: VideoMetadata,
+        maxDurationSec: Int = 10,
+        initialQuality: Int = 72
+    ): List<StickerPresetOption> {
+        val durSec = (meta.durationMs.coerceIn(500L, maxDurationSec.coerceIn(2, 60) * 1000L)) / 1000.0
+        val pixels = max(1L, meta.width.toLong() * meta.height.toLong())
+        val sourceFps = if (meta.fps in 1f..120f) meta.fps else 24f
+        val bpp = if (meta.bitrateBps > 0) meta.bitrateBps.toDouble() / (pixels * sourceFps) else 0.08
+        val complexity = bpp.coerceIn(0.05, 0.25) / 0.08
+
+        val candidates = listOf(
+            Triple(512, 15, initialQuality.coerceIn(55, 88)),
+            Triple(512, 10, initialQuality.coerceIn(50, 82)),
+            Triple(384, 12, initialQuality.coerceIn(50, 80)),
+            Triple(384, 8, initialQuality.coerceIn(45, 76)),
+            Triple(256, 10, initialQuality.coerceIn(45, 74)),
+            Triple(256, 6, initialQuality.coerceIn(38, 68))
+        )
+
+        val options = candidates.map { (dim, fps, q) ->
+            val aspect = aspectSize(meta.width, meta.height, meta.rotationDegrees, dim)
+            val estBytes = estimateFrameBytes(aspect.first, aspect.second, q, complexity) * fps * durSec
+            val estKb = (estBytes / 1024.0).roundToInt().coerceAtLeast(24)
+            StickerPresetOption(
+                id = "${dim}p_${fps}fps",
+                label = "${dim}px • ${fps}fps",
+                maxDimension = dim,
+                fps = fps,
+                quality = q,
+                estimatedKb = estKb,
+                fits500Kb = estKb <= 500,
+                fits1Mb = estKb <= 1000,
+                recommended = false
+            )
+        }
+        val recIdx = options.indexOfFirst { it.fits1Mb }.let { if (it >= 0) it else options.lastIndex }
+        return options.mapIndexed { idx, opt -> opt.copy(recommended = idx == recIdx) }
+    }
 }

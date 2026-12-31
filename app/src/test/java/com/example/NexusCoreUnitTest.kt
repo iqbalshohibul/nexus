@@ -129,4 +129,83 @@ class NexusCoreUnitTest {
         assertFalse(limiter.allow("user1", 4_000L))
         assertTrue(limiter.allow("user1", 12_000L))
     }
+
+    @Test
+    fun oggOpusWriter_producesValidRfc7845Container() {
+        val packets = listOf(
+            com.example.engine.media.OggOpusWriter.OpusPacket(byteArrayOf(0xFC.toByte(), 0x11, 0x22, 0x33), 960),
+            com.example.engine.media.OggOpusWriter.OpusPacket(byteArrayOf(0xFC.toByte(), 0x44, 0x55), 960)
+        )
+        val ogg = com.example.engine.media.OggOpusWriter.muxOpusPackets(packets, inputSampleRateHz = 48_000, channels = 1)
+        assertTrue(ogg.size > 70)
+        assertEquals("OggS", String(ogg, 0, 4, Charsets.US_ASCII))
+        val textRepr = String(ogg, Charsets.ISO_8859_1)
+        assertTrue(textRepr.contains("OpusHead"))
+        assertTrue(textRepr.contains("OpusTags"))
+    }
+
+    @Test
+    fun animatedWebpEncoder_injectsWhatsAppExifWithSoundSha256() {
+        // Minimal valid static VP8 WebP container (even-aligned 20-byte VP8 payload)
+        val vp8Payload = ByteArray(20).apply {
+            this[3] = 0x9D.toByte()
+            this[4] = 0x01
+            this[5] = 0x2A
+            this[6] = 0x00 // 512 LE = 0x0200
+            this[7] = 0x02
+            this[8] = 0x00
+            this[9] = 0x02
+        }
+        val innerSize = 4 + 8 + vp8Payload.size
+        val webpBytes = java.io.ByteArrayOutputStream().apply {
+            write("RIFF".toByteArray(Charsets.US_ASCII))
+            write(byteArrayOf((innerSize and 0xFF).toByte(), ((innerSize ushr 8) and 0xFF).toByte(), 0, 0))
+            write("WEBP".toByteArray(Charsets.US_ASCII))
+            write("VP8 ".toByteArray(Charsets.US_ASCII))
+            write(byteArrayOf(vp8Payload.size.toByte(), 0, 0, 0))
+            write(vp8Payload)
+        }.toByteArray()
+
+        val tmpFile = File.createTempFile("nexus_exif_test", ".webp")
+        try {
+            tmpFile.writeBytes(webpBytes)
+            val sha = com.example.engine.media.AnimatedWebpEncoder.computeSha256Base64("audio".toByteArray())
+            com.example.engine.media.AnimatedWebpEncoder.injectWhatsAppExif(
+                webpFile = tmpFile,
+                packId = "nexus-test",
+                packName = "NEXUS",
+                publisher = "Bot",
+                emojis = listOf("🔊"),
+                soundSha256Base64 = sha
+            )
+            val out = tmpFile.readBytes()
+            val str = String(out, Charsets.ISO_8859_1)
+            assertTrue(str.contains("VP8X"))
+            assertTrue(str.contains("EXIF"))
+            assertTrue(str.contains("sound-sha256"))
+            assertTrue(str.contains(sha))
+            val report = com.example.engine.media.AnimatedWebpEncoder.validateWebpFile(tmpFile)
+            assertTrue(report.isValid)
+        } finally {
+            tmpFile.delete()
+        }
+    }
+
+    @Test
+    fun adaptiveFpsController_buildsOptionsMatrix() {
+        val meta = VideoMetadata(
+            durationMs = 5_000L,
+            width = 720,
+            height = 1280,
+            rotationDegrees = 0,
+            fps = 30f,
+            bitrateBps = 2_000_000L,
+            hasAudio = true,
+            fileSizeBytes = 3_000_000L
+        )
+        val matrix = AdaptiveFpsController.buildOptionsMatrix(meta, maxDurationSec = 10, initialQuality = 72)
+        assertEquals(6, matrix.size)
+        assertEquals(1, matrix.count { it.recommended })
+        assertTrue(matrix.first().maxDimension >= matrix.last().maxDimension)
+    }
 }

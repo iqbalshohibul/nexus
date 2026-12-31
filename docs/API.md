@@ -20,7 +20,7 @@ Authorization: Bearer <AUTH_TOKEN>
 - `POST /api/v1/reconnect` — Menyambung ulang session SQLite yang sudah ada.
 - `POST /api/v1/disconnect` — Memutus koneksi socket secara aman.
 - `POST /api/v1/send/text` — Body `{ "chatJid": "...|self", "text": "...", "quotedId": "..." }`.
-- `POST /api/v1/send/sticker` — Body `{ "chatJid": "...|self", "webpBase64": "...", "isAnimated": false, "quotedId": "..." }`. Mengupload WebP terenkripsi ke CDN WhatsApp dan mengirim `StickerMessage`.
+- `POST /api/v1/send/sticker` — Body `{ "chatJid": "...|self", "webpBase64": "...", "isAnimated": false, "quotedId": "...", "audioBase64": "...", "audioMimeType": "audio/ogg; codecs=opus", "audioSeconds": 5, "emoji": "🔊" }`. Mengupload WebP (serta audio Ogg/Opus opsional sebagai Sound Sticker native WhatsApp field `134/1/26`) ke CDN WhatsApp dan mengirim ke chat tujuan.
 - `POST /api/v1/send/media` — Body `{ "chatJid": "...|self", "mimeType": "image/jpeg|video/mp4|audio/ogg|...", "base64": "...", "caption": "...", "fileName": "...", "quotedId": "...", "isPtt": true }`.
 - `POST /api/v1/react` — Body `{ "chatJid": "...", "senderJid": "...", "messageId": "...", "emoji": "⏳|✅|❌", "typing": true }`. Mengirim reaksi status proses di bawah perintah WA dan indikator *typing*.
 - `GET /api/v1/media/{id}` — Mengambil file media sementara dari cache backend (`wa_cache` + indeks SQLite persisten `nexus_ad_cache.db`, retensi 24 jam / 1500 pesan / soft cap 160 MB) untuk pemrosesan `.sticker`, `.toimg`, dan pemulihan anti-delete jangka panjang.

@@ -158,7 +158,7 @@ object CommandCatalog {
         CommandDefinition("settings", emptyList(), "Core", "Ringkasan konfigurasi aktif bot", ".settings"),
         CommandDefinition("owner", emptyList(), "Core", "Informasi pemilik bot terkonfigurasi", ".owner"),
         // Sticker
-        CommandDefinition("sticker", listOf("s", "stiker", "stickers"), "Sticker", "Ubah foto/video/GIF jadi sticker WebP (Adaptive FPS <=1MB)", ".s [mute|audio|mp4|split|quality]"),
+        CommandDefinition("sticker", listOf("s", "stiker", "stickers"), "Sticker", "Ubah foto/video/GIF jadi sticker WebP (Sound Sticker Ogg/Opus)", ".s [mute|audio|mp4|split|quality]"),
         CommandDefinition("toimg", emptyList(), "Sticker", "Konversi sticker WebP kembali ke PNG", ".toimg (reply sticker)"),
         CommandDefinition("tovideo", listOf("tovid"), "Sticker", "Konversi animated sticker ke MP4", ".tovideo (reply sticker)"),
         CommandDefinition("take", listOf("steal"), "Sticker", "Ubah metadata pack & author sticker", ".take Pack|Author"),
@@ -168,7 +168,7 @@ object CommandCatalog {
         CommandDefinition("meme", emptyList(), "Sticker", "Tambahkan teks atas|bawah ke foto jadi sticker", ".meme Atas|Bawah"),
         // Privacy / Recovery
         CommandDefinition("ghost", emptyList(), "Anti-Delete", "Lihat pesan terhapus terakhir yang tercatat", ".ghost", requiresBackend = true),
-        CommandDefinition("peek", emptyList(), "ViewOnce", "Cek metadata ViewOnce yang tersedia secara sah", ".peek", requiresBackend = true),
+        CommandDefinition("peek", emptyList(), "ViewOnce", "Peek ViewOnce via reply atau atur auto/dest/watch (pola Al-Jin)", ".peek (reply) | .peek auto on|off | .peek dest owner|chat", requiresBackend = true),
         CommandDefinition("lurk", emptyList(), "Anti-Delete", "Ringkasan statistik event pesan terhapus", ".lurk"),
         // Downloader
         CommandDefinition("dl", emptyList(), "Downloader", "Deteksi otomatis platform & unduh URL media", ".dl <url>"),
@@ -247,6 +247,9 @@ data class StickerJobResult(
     val audioPath: String? = null,
     val audioMimeType: String? = null,
     val audioSizeBytes: Long = 0L,
+    val audioDurationSec: Int = 0,
+    val soundSha256: String? = null,
+    val emoji: String = "🔊",
     val isPtt: Boolean = false,
     val frameCount: Int = 0,
     val appliedFps: Int = 0,

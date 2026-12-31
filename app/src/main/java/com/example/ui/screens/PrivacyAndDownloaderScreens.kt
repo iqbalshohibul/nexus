@@ -158,8 +158,9 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    "Auto-Forward ViewOnce Aktif: Saat pesan sekali lihat (foto/video/audio) masuk ke sesi WA tertaut Anda, media otomatis diunduh & dikirim ke " +
-                        (targetJid.ifBlank { selfJid.ifBlank { "nomor WA perangkat tertaut Anda" } }) + ".",
+                    "Auto-Peek & .peek (pola Al-Jin): ViewOnce yang terdekripsi / lolos PDO resend otomatis diteruskan ke " +
+                        (if (s.viewOnceTargetJid.equals("chat", true)) "Chat Asal" else targetJid.ifBlank { selfJid.ifBlank { "WA Tertaut (Owner DM)" } }) +
+                        ". Perintah WA: reply ViewOnce dengan .peek, atau .peek auto on|off, .peek dest owner|chat, .peek watch on|off.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.padding(14.dp)
@@ -171,10 +172,25 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
             NexusCard {
                 SectionHeader("Pengaturan ViewOnce")
                 Spacer(Modifier.height(8.dp))
-                SwitchSettingRow("ViewOnce Manager ON/OFF", "Deteksi event ViewOnce yang masuk", s.viewOnceEnabled, { viewModel.updateSetting("viewOnceEnabled", it) }, Icons.Outlined.Visibility)
-                SwitchSettingRow("Auto-Kirim Media ke WA Tertaut", "Unduh & teruskan media ViewOnce otomatis ke nomor tertaut", s.autoPeekViewOnce, { viewModel.updateSetting("autoPeekViewOnce", it) }, Icons.Outlined.AutoMode, "switch_auto_peek_viewonce")
-                SwitchSettingRow("Notifikasi Event", "Kirim ringkasan jika media tidak dapat diunduh", s.viewOnceNotify, { viewModel.updateSetting("viewOnceNotify", it) })
-                SwitchSettingRow("Izinkan Pengunduhan Media", "Wajib aktif agar file foto/video/audio ViewOnce bisa diteruskan", s.viewOnceSaveMedia, { viewModel.updateSetting("viewOnceSaveMedia", it) })
+                SwitchSettingRow("ViewOnce Manager ON/OFF", "Deteksi event ViewOnce & stanza UndecryptableMessage", s.viewOnceEnabled, { viewModel.updateSetting("viewOnceEnabled", it) }, Icons.Outlined.Visibility)
+                SwitchSettingRow("Auto-Peek ke Tujuan (.peek auto)", "Minta PDO resend & teruskan media ViewOnce otomatis", s.autoPeekViewOnce, { viewModel.updateSetting("autoPeekViewOnce", it) }, Icons.Outlined.AutoMode, "switch_auto_peek_viewonce")
+                SwitchSettingRow("Notifikasi Event", "Laporkan jika server WA mengirim <unavailable type='view_once'/>", s.viewOnceNotify, { viewModel.updateSetting("viewOnceNotify", it) })
+                SwitchSettingRow("Watch & Cache Media (.peek watch)", "Simpan cache sementara agar reply .peek dapat memulihkan", s.viewOnceSaveMedia, { viewModel.updateSetting("viewOnceSaveMedia", it) })
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = s.viewOnceTargetJid.isBlank() || s.viewOnceTargetJid.equals("owner", true),
+                        onClick = { targetJid = ""; viewModel.updateSetting("viewOnceTargetJid", "") },
+                        label = { Text("Dest: Owner DM") },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    )
+                    FilterChip(
+                        selected = s.viewOnceTargetJid.equals("chat", true),
+                        onClick = { targetJid = "chat"; viewModel.updateSetting("viewOnceTargetJid", "chat") },
+                        label = { Text("Dest: Chat Asal") },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = targetJid,
@@ -182,7 +198,7 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
                         targetJid = it
                         viewModel.updateSetting("viewOnceTargetJid", it.trim())
                     },
-                    label = { Text("Tujuan Media (Kosong = WA Tertaut Sendiri)") },
+                    label = { Text("Tujuan Media (Kosong = Owner DM, 'chat' = Chat Asal)") },
                     placeholder = { Text(selfJid.ifBlank { "6281234567890@s.whatsapp.net" }) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()

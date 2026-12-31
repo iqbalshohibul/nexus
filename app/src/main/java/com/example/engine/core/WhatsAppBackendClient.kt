@@ -376,18 +376,28 @@ class WhatsAppBackendClient(
         chatJid: String,
         webpFile: File,
         isAnimated: Boolean = false,
-        quotedId: String? = null
+        quotedId: String? = null,
+        audioFile: File? = null,
+        audioSeconds: Int = 0,
+        emoji: String = "🔊"
     ): BackendResult = withContext(Dispatchers.IO) {
         if (!webpFile.exists() || webpFile.length() == 0L) {
             return@withContext BackendResult(false, "File stiker WebP tidak ditemukan.")
         }
         val b64 = Base64.encodeToString(webpFile.readBytes(), Base64.NO_WRAP)
-        postBackendJson("/api/v1/send/sticker", JSONObject().apply {
+        val payload = JSONObject().apply {
             put("chatJid", normalizeTargetJid(chatJid))
             put("webpBase64", b64)
             put("isAnimated", isAnimated)
             if (!quotedId.isNullOrBlank()) put("quotedId", quotedId)
-        })
+            if (audioFile != null && audioFile.exists() && audioFile.length() > 0L) {
+                put("audioBase64", Base64.encodeToString(audioFile.readBytes(), Base64.NO_WRAP))
+                put("audioMimeType", "audio/ogg; codecs=opus")
+                put("audioSeconds", audioSeconds.coerceIn(1, 60))
+                put("emoji", emoji.ifBlank { "🔊" })
+            }
+        }
+        postBackendJson("/api/v1/send/sticker", payload)
     }
 
     suspend fun sendMediaFile(

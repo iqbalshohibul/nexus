@@ -218,4 +218,172 @@ object AnimatedWebpEncoder {
         (bytes[offset].toInt() and 0xFF) or
             ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
             ((bytes[offset + 2].toInt() and 0xFF) shl 16)
+
+    fun computeSha256Base64(bytes: ByteArray): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        return encodeBase64(digest)
+    }
+
+    private fun encodeBase64(data: ByteArray): String {
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        val out = StringBuilder(((data.size + 2) / 3) * 4)
+        var i = 0
+        while (i < data.size) {
+            val b0 = data[i].toInt() and 0xFF
+            val b1 = if (i + 1 < data.size) data[i + 1].toInt() and 0xFF else 0
+            val b2 = if (i + 2 < data.size) data[i + 2].toInt() and 0xFF else 0
+            val chunk = (b0 shl 16) or (b1 shl 8) or b2
+            out.append(alphabet[(chunk ushr 18) and 0x3F])
+            out.append(alphabet[(chunk ushr 12) and 0x3F])
+            out.append(if (i + 1 < data.size) alphabet[(chunk ushr 6) and 0x3F] else '=')
+            out.append(if (i + 2 < data.size) alphabet[chunk and 0x3F] else '=')
+            i += 3
+        }
+        return out.toString()
+    }
+
+    /**
+     * Embeds a WhatsApp-compliant little-endian TIFF EXIF chunk (`tag 0x5741` / "WA") inside a static
+     * or animated WebP container, carrying pack metadata and optional `sound-sha256` base64 digest.
+     */
+    fun injectWhatsAppExif(
+        webpFile: File,
+        packId: String,
+        packName: String,
+        publisher: String,
+        emojis: List<String> = listOf("🔊"),
+        soundSha256Base64: String? = null,
+        fallbackWidth: Int = 512,
+        fallbackHeight: Int = 512
+    ): File {
+        val src = webpFile.readBytes()
+        require(src.size >= 20 &&
+            String(src, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+            String(src, 8, 4, Charsets.US_ASCII) == "WEBP"
+        ) { "Bukan file WebP valid untuk injeksi EXIF WhatsApp." }
+
+        val chunks = mutableListOf<Pair<String, ByteArray>>()
+        var offset = 12
+        var width = fallbackWidth
+        var height = fallbackHeight
+        var hasAlpha = false
+        var isAnimated = false
+        var existingVp8xFlags = 0
+
+        while (offset + 8 <= src.size) {
+            val fourCc = String(src, offset, 4, Charsets.US_ASCII)
+            val size = readIntLE(src, offset + 4)
+            if (size < 0 || offset + 8 + size > src.size) break
+            val payload = src.copyOfRange(offset + 8, offset + 8 + size)
+            when (fourCc) {
+                "EXIF" -> { /* replace */ }
+                "VP8X" -> {
+                    if (payload.size >= 10) {
+                        existingVp8xFlags = payload[0].toInt() and 0xFF
+                        isAnimated = (existingVp8xFlags and 0x02) != 0
+                        hasAlpha = (existingVp8xFlags and 0x10) != 0
+                        width = readUInt24LE(payload, 4) + 1
+                        height = readUInt24LE(payload, 7) + 1
+                    }
+                }
+                "ALPH" -> {
+                    hasAlpha = true
+                    chunks.add(fourCc to payload)
+                }
+                "VP8 " -> {
+                    if (payload.size >= 10 &&
+                        (payload[3].toInt() and 0xFF) == 0x9D &&
+                        (payload[4].toInt() and 0xFF) == 0x01 &&
+                        (payload[5].toInt() and 0xFF) == 0x2A
+                    ) {
+                        width = ((payload[6].toInt() and 0xFF) or ((payload[7].toInt() and 0xFF) shl 8)) and 0x3FFF
+                        height = ((payload[8].toInt() and 0xFF) or ((payload[9].toInt() and 0xFF) shl 8)) and 0x3FFF
+                    }
+                    chunks.add(fourCc to payload)
+                }
+                "VP8L" -> {
+                    hasAlpha = true
+                    if (payload.size >= 5 && (payload[0].toInt() and 0xFF) == 0x2F) {
+                        val b0 = payload[1].toInt() and 0xFF
+                        val b1 = payload[2].toInt() and 0xFF
+                        val b2 = payload[3].toInt() and 0xFF
+                        val b3 = payload[4].toInt() and 0xFF
+                        val packed = b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+                        width = (packed and 0x3FFF) + 1
+                        height = ((packed ushr 14) and 0x3FFF) + 1
+                    }
+                    chunks.add(fourCc to payload)
+                }
+                else -> chunks.add(fourCc to payload)
+            }
+            offset += 8 + size + (size and 1)
+        }
+
+        val vp8xFlags = existingVp8xFlags or 0x08 or (if (hasAlpha) 0x10 else 0) or (if (isAnimated) 0x02 else 0)
+        val vp8xPayload = ByteArray(10).apply {
+            this[0] = (vp8xFlags and 0xFF).toByte()
+            writeUInt24LE(this, 4, (width.coerceIn(1, 16383)) - 1)
+            writeUInt24LE(this, 7, (height.coerceIn(1, 16383)) - 1)
+        }
+
+        val cleanEmojis = emojis.ifEmpty { listOf("🔊") }.joinToString(",") { "\"${escapeJson(it)}\"" }
+        val jsonText = buildString {
+            append('{')
+            append("\"sticker-pack-id\":\"").append(escapeJson(packId.ifBlank { "nexus-bot-pack" })).append("\",")
+            append("\"sticker-pack-name\":\"").append(escapeJson(packName.ifBlank { "NEXUS Bot" })).append("\",")
+            append("\"sticker-pack-publisher\":\"").append(escapeJson(publisher.ifBlank { "NEXUS MD" })).append("\",")
+            append("\"emojis\":[").append(cleanEmojis).append(']')
+            if (!soundSha256Base64.isNullOrBlank()) {
+                append(",\"sound-sha256\":\"").append(escapeJson(soundSha256Base64)).append('"')
+            }
+            append('}')
+        }
+        val jsonBytes = jsonText.toByteArray(Charsets.UTF_8)
+
+        // WhatsApp Little-Endian TIFF Header (tag 0x5741 = "WA")
+        val exifHeader = byteArrayOf(
+            0x49, 0x49, 0x2A, 0x00, // II*\0
+            0x08, 0x00, 0x00, 0x00, // IFD offset 8
+            0x01, 0x00,             // 1 tag entry
+            0x41, 0x57,             // Tag 0x5741 LE
+            0x07, 0x00,             // Type UNDEFINED
+            0x00, 0x00, 0x00, 0x00, // Count placeholder
+            0x16, 0x00, 0x00, 0x00  // Value offset = 22
+        )
+        ByteBuffer.wrap(exifHeader, 14, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(jsonBytes.size)
+        val exifPayload = ByteArray(exifHeader.size + jsonBytes.size)
+        System.arraycopy(exifHeader, 0, exifPayload, 0, exifHeader.size)
+        System.arraycopy(jsonBytes, 0, exifPayload, exifHeader.size, jsonBytes.size)
+
+        val outChunks = ByteArrayOutputStream()
+        writeChunk(outChunks, "VP8X", vp8xPayload)
+        for ((fourCc, data) in chunks) {
+            writeChunk(outChunks, fourCc, data)
+        }
+        writeChunk(outChunks, "EXIF", exifPayload)
+
+        val inner = outChunks.toByteArray()
+        val riffSize = 4 + inner.size
+        FileOutputStream(webpFile).use { out ->
+            out.write("RIFF".toByteArray(Charsets.US_ASCII))
+            out.write(intToLE(riffSize))
+            out.write("WEBP".toByteArray(Charsets.US_ASCII))
+            out.write(inner)
+            out.flush()
+        }
+        return webpFile
+    }
+
+    private fun escapeJson(s: String): String = buildString(s.length) {
+        for (ch in s) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> append(ch)
+            }
+        }
+    }
 }

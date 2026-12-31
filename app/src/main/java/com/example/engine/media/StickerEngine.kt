@@ -8,10 +8,10 @@ import java.io.File
 /**
  * Priority Sticker Engine implementing:
  * - Static WebP stickers (1:1 crop, circle, transparent, <=100KB optimization)
- * - Animated Video -> WebP stickers with Adaptive FPS Controller (<=1MB target, zero-freeze monotonic timestamps)
- * - Dual output for videos with audio (Animated WebP + synchronized MP4 with audio)
+ * - Animated Video -> WebP stickers with Adaptive FPS Controller & Options Matrix
+ * - Native WhatsApp Sound Stickers (`oktanon/stickers-audio`: WebP WA EXIF `sound-sha256` + RFC 7845 Ogg/Opus)
+ * - Supporting custom external audio files attached to static photos or videos (up to 60s)
  * - Text/meme stickers (.ttp / .meme) and WebP -> PNG conversion (.toimg)
- * - 1-time auto retry with lighter parameters and strict temporary file cleanup.
  */
 class StickerEngine(
     private val media: MediaProcessingEngine,
@@ -22,10 +22,13 @@ class StickerEngine(
         imageFile: File,
         circleCrop: Boolean = false,
         centerCrop: Boolean = true,
-        targetMaxKb: Int = 100
+        targetMaxKb: Int = 100,
+        customAudioFile: File? = null,
+        emoji: String = "🔊"
     ): StickerJobResult {
         val outFile = media.createTempFile("static_stk", "webp")
         return try {
+            val settings = repo.getSettings()
             val decoded = media.decodeBitmapSafe(imageFile, maxDim = 1024)
             val cropped = media.cropAndScaleSticker(decoded, 512, circleCrop = circleCrop, centerCrop = centerCrop)
             if (decoded !== cropped) decoded.recycle()
@@ -40,17 +43,50 @@ class StickerEngine(
             cropped.recycle()
             outFile.writeBytes(bytes)
 
+            var extractedAudio: MediaProcessingEngine.ExtractedAudio? = null
+            var soundSha256: String? = null
+            var warning: String? = null
+            if (customAudioFile != null && customAudioFile.exists()) {
+                val maxAudioMs = settings.stickerMaxDurationSec.coerceIn(2, 60) * 1000L
+                extractedAudio = media.extractAudioTrack(customAudioFile, maxDurationMs = maxAudioMs)
+                if (extractedAudio != null && extractedAudio.isOggOpus) {
+                    soundSha256 = AnimatedWebpEncoder.computeSha256Base64(extractedAudio.file.readBytes())
+                } else if (extractedAudio == null) {
+                    warning = "File audio tambahan tidak dapat di-decode; dikirim sebagai stiker biasa."
+                }
+            }
+
+            AnimatedWebpEncoder.injectWhatsAppExif(
+                webpFile = outFile,
+                packId = "nexus-${settings.stickerPackName.lowercase().replace(Regex("[^a-z0-9]"), "")}",
+                packName = settings.stickerPackName,
+                publisher = settings.stickerAuthor,
+                emojis = listOf(emoji.ifBlank { "🔊" }),
+                soundSha256Base64 = soundSha256,
+                fallbackWidth = 512,
+                fallbackHeight = 512
+            )
+
             val check = AnimatedWebpEncoder.validateWebpFile(outFile)
             StickerJobResult(
                 success = check.isValid,
                 webpPath = outFile.absolutePath,
                 webpSizeBytes = outFile.length(),
+                audioPath = extractedAudio?.file?.absolutePath,
+                audioMimeType = extractedAudio?.mimeType,
+                audioSizeBytes = extractedAudio?.sizeBytes ?: 0L,
+                audioDurationSec = extractedAudio?.durationSeconds ?: 0,
+                soundSha256 = soundSha256,
+                emoji = emoji.ifBlank { "🔊" },
+                isPtt = extractedAudio?.isPtt ?: false,
                 frameCount = 1,
                 appliedFps = 1,
                 appliedDimension = 512,
                 appliedQuality = quality,
                 isAnimated = false,
+                hasAudio = extractedAudio != null,
                 validWebpHeader = check.isValid,
+                warning = warning,
                 error = if (check.isValid) null else check.reason
             )
         } catch (e: Exception) {
@@ -63,10 +99,20 @@ class StickerEngine(
     suspend fun createTextSticker(text: String, textColor: Int = Color.WHITE): StickerJobResult {
         val outFile = media.createTempFile("ttp_stk", "webp")
         return try {
+            val settings = repo.getSettings()
             val bmp = media.renderTextSticker(text, size = 512, textColor = textColor)
             val bytes = media.encodeBitmapToWebpBytes(bmp, quality = 90, lossless = true)
             bmp.recycle()
             outFile.writeBytes(bytes)
+            AnimatedWebpEncoder.injectWhatsAppExif(
+                webpFile = outFile,
+                packId = "nexus-ttp",
+                packName = settings.stickerPackName,
+                publisher = settings.stickerAuthor,
+                emojis = listOf("💬"),
+                fallbackWidth = 512,
+                fallbackHeight = 512
+            )
             val check = AnimatedWebpEncoder.validateWebpFile(outFile)
             StickerJobResult(
                 success = check.isValid,
@@ -89,12 +135,22 @@ class StickerEngine(
     suspend fun createMemeSticker(imageFile: File, topText: String, bottomText: String): StickerJobResult {
         val outFile = media.createTempFile("meme_stk", "webp")
         return try {
+            val settings = repo.getSettings()
             val decoded = media.decodeBitmapSafe(imageFile, maxDim = 1024)
             val memeBmp = media.renderMemeOverlay(decoded, topText, bottomText)
             if (decoded !== memeBmp) decoded.recycle()
             val bytes = media.encodeBitmapToWebpBytes(memeBmp, quality = 85, lossless = false)
             memeBmp.recycle()
             outFile.writeBytes(bytes)
+            AnimatedWebpEncoder.injectWhatsAppExif(
+                webpFile = outFile,
+                packId = "nexus-meme",
+                packName = settings.stickerPackName,
+                publisher = settings.stickerAuthor,
+                emojis = listOf("😂"),
+                fallbackWidth = 512,
+                fallbackHeight = 512
+            )
             val check = AnimatedWebpEncoder.validateWebpFile(outFile)
             StickerJobResult(
                 success = check.isValid,
@@ -115,12 +171,16 @@ class StickerEngine(
     }
 
     /**
-     * Converts a video file into an animated WebP sticker (<=1MB target) and optionally
-     * produces a synchronized MP4 with audio when the source contains audio.
+     * Converts a video file into an animated WebP sticker (with optional Resolution x FPS preset)
+     * and extracts/transcodes Ogg/Opus audio (from [customAudioFile] or [videoFile]) plus
+     * `sound-sha256` WA EXIF metadata so it can be sent as a native WhatsApp Sound Sticker.
      */
     suspend fun createAnimatedStickerFromVideo(
         videoFile: File,
-        mode: String = "AUTO" // AUTO, MUTE, AUDIO, MP4, SPLIT, QUALITY
+        mode: String = "AUTO", // AUTO, MUTE, AUDIO, MP4, SPLIT, QUALITY
+        customAudioFile: File? = null,
+        overridePreset: AdaptiveFpsController.StickerPresetOption? = null,
+        emoji: String = "🔊"
     ): StickerJobResult {
         val settings = repo.getSettings()
         val normalizedMode = mode.uppercase().ifBlank { settings.stickerOutputMode }
@@ -132,17 +192,22 @@ class StickerEngine(
 
         val wantsMp4 = normalizedMode == "MP4" || normalizedMode == "SPLIT"
         val wantsSticker = normalizedMode != "MP4"
-        val wantsAudio = meta.hasAudio && normalizedMode != "MUTE"
-        val maxDurationMs = settings.stickerMaxDurationSec * 1000L
+        val hasAnyAudioInput = (customAudioFile != null && customAudioFile.exists()) || meta.hasAudio
+        val wantsAudio = hasAnyAudioInput && normalizedMode != "MUTE"
+        val maxDurationMs = settings.stickerMaxDurationSec.coerceIn(2, 60) * 1000L
 
         var mp4File: File? = null
         var extractedAudio: MediaProcessingEngine.ExtractedAudio? = null
+        var soundSha256: String? = null
         var warning: String? = null
 
         if (wantsAudio) {
-            extractedAudio = media.extractAudioTrack(videoFile, maxDurationMs = maxDurationMs)
-            if (extractedAudio != null) {
-                warning = "Audio (${extractedAudio.file.extension.uppercase()}) diekstrak sebagai Voice Note/Audio pendamping karena format stiker WebP standar WhatsApp tidak mendukung audio tertanam."
+            val audioSource = customAudioFile?.takeIf { it.exists() } ?: videoFile
+            extractedAudio = media.extractAudioTrack(audioSource, maxDurationMs = maxDurationMs)
+            if (extractedAudio != null && extractedAudio.isOggOpus) {
+                soundSha256 = AnimatedWebpEncoder.computeSha256Base64(extractedAudio.file.readBytes())
+            } else if (extractedAudio != null) {
+                warning = "Codec audio perangkat tidak mendukung Opus encoder; audio M4A disiapkan sebagai pendamping."
             }
         }
 
@@ -169,9 +234,12 @@ class StickerEngine(
                 audioPath = extractedAudio?.file?.absolutePath,
                 audioMimeType = extractedAudio?.mimeType,
                 audioSizeBytes = extractedAudio?.sizeBytes ?: 0L,
+                audioDurationSec = extractedAudio?.durationSeconds ?: 0,
+                soundSha256 = soundSha256,
+                emoji = emoji.ifBlank { "🔊" },
                 isPtt = extractedAudio?.isPtt ?: false,
                 durationMs = meta.durationMs.coerceAtMost(maxDurationMs),
-                hasAudio = meta.hasAudio,
+                hasAudio = hasAnyAudioInput,
                 warning = warning,
                 error = if (mp4File == null) warning else null
             )
@@ -183,16 +251,24 @@ class StickerEngine(
             targetKb = settings.stickerTargetKb,
             maxKb = settings.stickerMaxKb,
             maxDurationSec = settings.stickerMaxDurationSec,
-            maxFps = settings.stickerMaxFps,
-            initialQuality = settings.stickerWebpQuality,
+            maxFps = overridePreset?.fps ?: settings.stickerMaxFps,
+            initialQuality = overridePreset?.quality ?: settings.stickerWebpQuality,
             highQualityMode = highQuality
         )
+        if (overridePreset != null) {
+            val aspect = AdaptiveFpsController.aspectSize(meta.width, meta.height, meta.rotationDegrees, overridePreset.maxDimension)
+            plan = plan.copy(
+                targetWidth = aspect.first,
+                targetHeight = aspect.second,
+                targetFps = overridePreset.fps,
+                quality = overridePreset.quality
+            )
+        }
 
         val outWebp = media.createTempFile("anim_stk", "webp")
         var retried = false
         var lastError: String? = null
 
-        // Decode video AT MOST 2 passes (fast single pass + optional smaller fallback only if still > maxBytes)
         for (pass in 0..1) {
             try {
                 val rawTimestamps = AdaptiveFpsController.buildMonotonicTimestampsUs(plan.trimDurationMs, plan.targetFps)
@@ -213,7 +289,6 @@ class StickerEngine(
                 var activeFrames = decodedFrames
                 var effectiveFps = ((activeFrames.size * 1000.0) / plan.trimDurationMs.coerceAtLeast(100L)).toInt().coerceAtLeast(1)
 
-                // Fast in-memory subsampling loop (takes milliseconds instead of re-seeking video!)
                 var subAttempt = 0
                 var report = AnimatedWebpEncoder.muxAnimatedWebp(
                     frames = activeFrames,
@@ -241,10 +316,23 @@ class StickerEngine(
                 }
 
                 if (report.totalSizeBytes <= plan.maxBytes || pass == 1) {
+                    // Embed WhatsApp EXIF chunk ("WA") with pack metadata + sound-sha256
+                    AnimatedWebpEncoder.injectWhatsAppExif(
+                        webpFile = outWebp,
+                        packId = "nexus-${settings.stickerPackName.lowercase().replace(Regex("[^a-z0-9]"), "")}",
+                        packName = settings.stickerPackName,
+                        publisher = settings.stickerAuthor,
+                        emojis = listOf(emoji.ifBlank { "🔊" }),
+                        soundSha256Base64 = soundSha256,
+                        fallbackWidth = plan.targetWidth,
+                        fallbackHeight = plan.targetHeight
+                    )
+                    report = AnimatedWebpEncoder.validateWebpFile(outWebp)
+
                     repo.log(
                         "INFO",
                         "StickerEngine",
-                        "Animated WebP selesai: ${report.totalSizeBytes / 1024}KB, ${report.frameCount}f @ ${effectiveFps}fps, ${plan.targetWidth}x${plan.targetHeight} (pass=${pass + 1}, audio=${extractedAudio != null})"
+                        "Animated WebP selesai: ${report.totalSizeBytes / 1024}KB, ${report.frameCount}f @ ${effectiveFps}fps, ${plan.targetWidth}x${plan.targetHeight} (ogg=${extractedAudio?.isOggOpus == true})"
                     )
                     if (meta.durationMs > plan.trimDurationMs) {
                         val trimMsg = "Video dipotong ke ${plan.trimDurationMs / 1000}s sesuai batas durasi."
@@ -253,8 +341,8 @@ class StickerEngine(
                     if (report.totalSizeBytes > plan.maxBytes) {
                         val limitMsg = "Ukuran hasil (${report.totalSizeBytes / 1024}KB) sedikit di atas target ${plan.maxBytes / 1024}KB."
                         warning = if (warning == null) limitMsg else "$warning | $limitMsg"
-                    } else if (report.totalSizeBytes > AdaptiveFpsController.HARD_MAX_BYTES || plan.trimDurationMs > 10_000L) {
-                        val compatMsg = "Peringatan kompatibilitas WhatsApp: ukuran > 1 MB atau durasi > 10 detik mungkin ditolak oleh WhatsApp."
+                    } else if (report.totalSizeBytes > AdaptiveFpsController.HARD_MAX_BYTES) {
+                        val compatMsg = "Peringatan kompatibilitas WhatsApp: ukuran WebP > 1 MB mungkin ditolak server stiker."
                         warning = if (warning == null) compatMsg else "$warning | $compatMsg"
                     }
                     return StickerJobResult(
@@ -266,6 +354,9 @@ class StickerEngine(
                         audioPath = extractedAudio?.file?.absolutePath,
                         audioMimeType = extractedAudio?.mimeType,
                         audioSizeBytes = extractedAudio?.sizeBytes ?: 0L,
+                        audioDurationSec = extractedAudio?.durationSeconds ?: 0,
+                        soundSha256 = soundSha256,
+                        emoji = emoji.ifBlank { "🔊" },
                         isPtt = extractedAudio?.isPtt ?: false,
                         frameCount = report.frameCount,
                         appliedFps = effectiveFps,
@@ -273,14 +364,13 @@ class StickerEngine(
                         appliedQuality = plan.quality,
                         durationMs = plan.trimDurationMs,
                         isAnimated = true,
-                        hasAudio = meta.hasAudio,
+                        hasAudio = hasAnyAudioInput,
                         validWebpHeader = true,
                         retriedWithLighterParams = retried,
                         warning = warning
                     )
                 }
 
-                // Still over limit even after frame subsampling -> single lighter dimension/quality re-decode
                 retried = true
                 val nextDim = (maxOf(plan.targetWidth, plan.targetHeight) * 2 / 3).coerceIn(220, 320)
                 val aspect = AdaptiveFpsController.aspectSize(meta.width, meta.height, meta.rotationDegrees, nextDim)
@@ -311,8 +401,10 @@ class StickerEngine(
             audioPath = extractedAudio?.file?.absolutePath,
             audioMimeType = extractedAudio?.mimeType,
             audioSizeBytes = extractedAudio?.sizeBytes ?: 0L,
+            audioDurationSec = extractedAudio?.durationSeconds ?: 0,
+            soundSha256 = soundSha256,
             isPtt = extractedAudio?.isPtt ?: false,
-            hasAudio = meta.hasAudio,
+            hasAudio = hasAnyAudioInput,
             retriedWithLighterParams = retried,
             error = lastError ?: "Encoding animated WebP gagal."
         )

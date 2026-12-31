@@ -20,7 +20,9 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	_ "modernc.org/sqlite"
 )
 
@@ -168,6 +170,9 @@ type Manager struct {
 
 	forwardedMu    sync.Mutex
 	forwardedVOIds map[string]time.Time
+
+	pendingVOMu sync.Mutex
+	pendingVO   map[string]bool
 }
 
 func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, error) {
@@ -210,6 +215,7 @@ func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, er
 		mediaCache:     make(map[string]cachedMedia, 64),
 		groupNames:     make(map[string]string, 32),
 		forwardedVOIds: make(map[string]time.Time, 32),
+		pendingVO:      make(map[string]bool, 32),
 	}
 	m.restoreMediaIndexFromDB()
 	client.AddEventHandler(m.handleWhatsAppEvent)
@@ -528,6 +534,111 @@ func (m *Manager) SendSticker(ctx context.Context, chatJIDStr string, webpData [
 	return err
 }
 
+// SendSoundSticker sends a native WhatsApp Sound Sticker using Message unknown field 134 -> field 1 -> field 26
+// (StickerMessage with appended field 24=0, 25=emoji, 26=AudioMessage Ogg/Opus).
+func (m *Manager) SendSoundSticker(
+	ctx context.Context,
+	chatJIDStr string,
+	webpData []byte,
+	oggAudioData []byte,
+	audioSeconds uint32,
+	isAnimated bool,
+	emoji string,
+	quotedID string,
+) error {
+	if len(webpData) == 0 {
+		return fmt.Errorf("data sticker WebP kosong")
+	}
+	if len(oggAudioData) == 0 {
+		return m.SendSticker(ctx, chatJIDStr, webpData, isAnimated, quotedID)
+	}
+	jid, err := m.resolveTargetJID(chatJIDStr)
+	if err != nil {
+		return err
+	}
+
+	stkUp, err := m.client.Upload(ctx, webpData, whatsmeow.MediaImage)
+	if err != nil {
+		return fmt.Errorf("upload sticker webp gagal: %w", err)
+	}
+	audUp, err := m.client.Upload(ctx, oggAudioData, whatsmeow.MediaAudio)
+	if err != nil {
+		return fmt.Errorf("upload audio ogg gagal: %w", err)
+	}
+
+	var ctxInfo *waE2E.ContextInfo
+	if quotedID != "" {
+		ctxInfo = &waE2E.ContextInfo{
+			StanzaID: proto.String(quotedID),
+		}
+	}
+
+	stickerMsg := &waE2E.StickerMessage{
+		URL:           proto.String(stkUp.URL),
+		DirectPath:    proto.String(stkUp.DirectPath),
+		MediaKey:      stkUp.MediaKey,
+		Mimetype:      proto.String("image/webp"),
+		FileEncSHA256: stkUp.FileEncSHA256,
+		FileSHA256:    stkUp.FileSHA256,
+		FileLength:    proto.Uint64(stkUp.FileLength),
+		Width:         proto.Uint32(512),
+		Height:        proto.Uint32(512),
+		IsAnimated:    proto.Bool(isAnimated),
+		ContextInfo:   ctxInfo,
+	}
+	stickerBytes, err := proto.Marshal(stickerMsg)
+	if err != nil {
+		return fmt.Errorf("marshal StickerMessage gagal: %w", err)
+	}
+
+	if audioSeconds == 0 {
+		audioSeconds = 1
+	}
+	audioMsg := &waE2E.AudioMessage{
+		URL:           proto.String(audUp.URL),
+		DirectPath:    proto.String(audUp.DirectPath),
+		MediaKey:      audUp.MediaKey,
+		Mimetype:      proto.String("audio/ogg; codecs=opus"),
+		FileEncSHA256: audUp.FileEncSHA256,
+		FileSHA256:    audUp.FileSHA256,
+		FileLength:    proto.Uint64(audUp.FileLength),
+		Seconds:       proto.Uint32(audioSeconds),
+		PTT:           proto.Bool(false),
+	}
+	audioBytes, err := proto.Marshal(audioMsg)
+	if err != nil {
+		return fmt.Errorf("marshal AudioMessage gagal: %w", err)
+	}
+
+	cleanEmoji := strings.TrimSpace(emoji)
+	if cleanEmoji == "" {
+		cleanEmoji = "🔊"
+	}
+
+	stickerPayload := make([]byte, len(stickerBytes), len(stickerBytes)+len(audioBytes)+32)
+	copy(stickerPayload, stickerBytes)
+	stickerPayload = protowire.AppendTag(stickerPayload, 24, protowire.VarintType)
+	stickerPayload = protowire.AppendVarint(stickerPayload, 0)
+	stickerPayload = protowire.AppendTag(stickerPayload, 25, protowire.BytesType)
+	stickerPayload = protowire.AppendBytes(stickerPayload, []byte(cleanEmoji))
+	stickerPayload = protowire.AppendTag(stickerPayload, 26, protowire.BytesType)
+	stickerPayload = protowire.AppendBytes(stickerPayload, audioBytes)
+
+	var innerWrap []byte
+	innerWrap = protowire.AppendTag(innerWrap, 26, protowire.BytesType)
+	innerWrap = protowire.AppendBytes(innerWrap, stickerPayload)
+
+	var rawUnknown []byte
+	rawUnknown = protowire.AppendTag(rawUnknown, 134, protowire.BytesType)
+	rawUnknown = protowire.AppendBytes(rawUnknown, innerWrap)
+
+	msg := &waE2E.Message{}
+	msg.ProtoReflect().SetUnknown(protoreflect.RawFields(rawUnknown))
+
+	_, err = m.client.SendMessage(ctx, jid, msg)
+	return err
+}
+
 func (m *Manager) SendMedia(ctx context.Context, chatJIDStr string, data []byte, mimeType, caption, fileName, quotedID string, pttOverride *bool) (types.MessageID, error) {
 	if len(data) == 0 {
 		return "", fmt.Errorf("data media kosong")
@@ -746,30 +857,32 @@ func (m *Manager) handleWhatsAppEvent(raw interface{}) {
 		m.broadcast(OutgoingEvent{Type: "connected", Status: "CONNECTED", JID: m.JIDString(), SelfJID: m.SelfJIDString(), Timestamp: now})
 	case *events.Disconnected:
 		m.broadcast(OutgoingEvent{Type: "disconnected", Status: "DISCONNECTED", Reason: "Socket closed", Timestamp: now})
+	case *events.UndecryptableMessage:
+		go m.handleUndecryptableMessage(v)
 	case *events.Message:
 		m.dispatchMessageEvent(v)
 	}
 }
 
 type extractedMedia struct {
-	msgType        string
-	caption        string
-	mimeType       string
-	fileName       string
-	sizeBytes      int64
-	downloadable   whatsmeow.DownloadableMessage
-	ctxInfo        *waE2E.ContextInfo
-	text           string
-	mediaViewOnce  bool
-	hasURL         bool
-	hasDirectPath  bool
-	hasMediaKey    bool
+	msgType       string
+	caption       string
+	mimeType      string
+	fileName      string
+	sizeBytes     int64
+	downloadable  whatsmeow.DownloadableMessage
+	ctxInfo       *waE2E.ContextInfo
+	text          string
+	mediaViewOnce bool
+	hasURL        bool
+	hasDirectPath bool
+	hasMediaKey   bool
 }
 
 func unwrapMessage(root *waE2E.Message) (*waE2E.Message, bool) {
 	cur := root
 	isVO := false
-	for i := 0; i < 8 && cur != nil; i++ {
+	for i := 0; i < 10 && cur != nil; i++ {
 		if dsm := cur.GetDeviceSentMessage(); dsm != nil && dsm.GetMessage() != nil {
 			cur = dsm.GetMessage()
 			continue
@@ -791,6 +904,14 @@ func unwrapMessage(root *waE2E.Message) (*waE2E.Message, bool) {
 		}
 		if eph := cur.GetEphemeralMessage(); eph != nil && eph.GetMessage() != nil {
 			cur = eph.GetMessage()
+			continue
+		}
+		if fp := cur.GetFutureProofMessage(); fp != nil && fp.GetMessage() != nil {
+			cur = fp.GetMessage()
+			continue
+		}
+		if ed := cur.GetEditedMessage(); ed != nil && ed.GetMessage() != nil {
+			cur = ed.GetMessage()
 			continue
 		}
 		if dwc := cur.GetDocumentWithCaptionMessage(); dwc != nil && dwc.GetMessage() != nil {
@@ -966,6 +1087,15 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 	if v.Message == nil && v.RawMessage == nil {
 		return
 	}
+	// Mark PDO resend resolved if this matches a pending ViewOnce unavailable request
+	if v.Info.ID != "" {
+		m.resolvePendingVO(v.Info.ID)
+	}
+	if v.UnavailableRequestID != "" {
+		log.Printf("INFO: Unavailable PDO resend arrived (reqID=%s, msgID=%s, chat=%s)", v.UnavailableRequestID, v.Info.ID, v.Info.Chat)
+		m.resolvePendingVO(v.Info.ID)
+	}
+
 	// Skip echo of our own forwarded ViewOnce copies
 	if m.isForwardedVO(v.Info.ID) {
 		return
@@ -1166,27 +1296,145 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 	})
 }
 
+func (m *Manager) markPendingVO(id string) {
+	if id == "" {
+		return
+	}
+	m.pendingVOMu.Lock()
+	m.pendingVO[id] = true
+	m.pendingVOMu.Unlock()
+}
+
+func (m *Manager) resolvePendingVO(id string) {
+	if id == "" {
+		return
+	}
+	m.pendingVOMu.Lock()
+	delete(m.pendingVO, id)
+	m.pendingVOMu.Unlock()
+}
+
+func (m *Manager) consumePendingVO(id string) bool {
+	if id == "" {
+		return false
+	}
+	m.pendingVOMu.Lock()
+	stillPending := m.pendingVO[id]
+	delete(m.pendingVO, id)
+	m.pendingVOMu.Unlock()
+	return stillPending
+}
+
+func (m *Manager) resolveViewOnceDest(cfg BotConfig, originChat types.JID) string {
+	target := strings.TrimSpace(cfg.ViewOnceTargetJid)
+	if strings.EqualFold(target, "chat") && !originChat.IsEmpty() {
+		return originChat.String()
+	}
+	if target == "" || strings.EqualFold(target, "owner") {
+		return "self"
+	}
+	return target
+}
+
+func (m *Manager) handleUndecryptableMessage(v *events.UndecryptableMessage) {
+	if v == nil {
+		return
+	}
+	log.Printf("WARN: UndecryptableMessage (id=%s, unavail=%v, type=%s, fail=%v, chat=%s, sender=%s, isFromMe=%v)",
+		v.Info.ID, v.IsUnavailable, v.UnavailableType, v.DecryptFailMode, v.Info.Chat, v.Info.Sender, v.Info.IsFromMe)
+
+	if !v.IsUnavailable || v.UnavailableType != events.UnavailableTypeViewOnce {
+		return
+	}
+	cfg := m.GetConfig()
+	if !cfg.BotEnabled || !cfg.ViewOnceEnabled {
+		return
+	}
+
+	m.markPendingVO(v.Info.ID)
+
+	// Request primary phone resend via WhatsApp Peer Data Operation (PDO)
+	if m.client.Store.ID != nil {
+		reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		reqMsg := m.client.BuildUnavailableMessageRequest(v.Info.Chat, v.Info.Sender, v.Info.ID)
+		_, err := m.client.SendMessage(reqCtx, m.client.Store.ID.ToJID(), reqMsg, whatsmeow.SendRequestExtra{Peer: true})
+		cancel()
+		if err != nil {
+			log.Printf("WARN: PDO BuildUnavailableMessageRequest send failed (id=%s): %v", v.Info.ID, err)
+		} else {
+			log.Printf("INFO: Requested primary device PDO resend for ViewOnce id=%s", v.Info.ID)
+		}
+	}
+
+	// Wait briefly to see if primary phone fulfills PDO resend into dispatchMessageEvent
+	time.Sleep(4500 * time.Millisecond)
+	if !m.consumePendingVO(v.Info.ID) {
+		// Already resolved by *events.Message from PDO resend
+		return
+	}
+
+	senderName := strings.TrimSpace(v.Info.PushName)
+	if senderName == "" {
+		senderName = v.Info.Sender.User
+	}
+	sourceLabel, isStatus := m.resolveSourceLabel(v.Info.Chat, v.Info.IsGroup)
+	now := v.Info.Timestamp.UnixMilli()
+	if now == 0 {
+		now = time.Now().UnixMilli()
+	}
+
+	target := m.resolveViewOnceDest(cfg, v.Info.Chat)
+	forwardedAlert := false
+	reason := "Server WhatsApp mengirim stanza <unavailable type='view_once'/> ke perangkat tertaut dan HP utama menolak PDO resend (pembatasan privasi ViewOnce WA MD). Reply pesan ViewOnce tsb dengan .peek di WA atau buka dari WA utama."
+
+	if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		alert := fmt.Sprintf("[VIEWONCE]\nSumber: %s\nDari: %s (%s)\nStatus: Terkunci oleh WhatsApp (<unavailable type='view_once'/>).\nTips: Coba reply gelembung ViewOnce tsb dengan %speek.",
+			sourceLabel, senderName, v.Info.Sender.User, cfg.Prefix)
+		if err := m.SendText(ctx, target, alert, ""); err == nil {
+			forwardedAlert = true
+		}
+		cancel()
+	}
+
+	m.broadcast(OutgoingEvent{
+		Type:             "view_once",
+		MessageID:        v.Info.ID,
+		ChatJID:          v.Info.Chat.String(),
+		SenderJID:        v.Info.Sender.String(),
+		SenderName:       senderName,
+		SourceLabel:      sourceLabel,
+		MessageType:      "VIEW_ONCE_LOCKED",
+		IsGroup:          v.Info.IsGroup,
+		IsStatus:         isStatus,
+		IsViewOnce:       true,
+		IsFromMe:         v.Info.IsFromMe,
+		AlreadyForwarded: forwardedAlert,
+		MediaAvailable:   false,
+		Reason:           reason,
+		SelfJID:          m.SelfJIDString(),
+		Timestamp:        now,
+	})
+}
+
 func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extractedMedia, senderName, sourceLabel string, isStatus bool, now int64) {
 	maxBytes := int64(cfg.ViewOnceMaxSizeMb) * 1024 * 1024
 	if maxBytes <= 0 {
 		maxBytes = 20 * 1024 * 1024
 	}
 
-	var mediaID string
+	var mediaID, mediaPath string
 	mediaSize := details.sizeBytes
 	mediaAvail := details.downloadable != nil
 	forwarded := false
-	target := strings.TrimSpace(cfg.ViewOnceTargetJid)
-	if target == "" {
-		target = "self"
-	}
+	target := m.resolveViewOnceDest(cfg, v.Info.Chat)
 
-	// Download & auto-forward actual ViewOnce media to linked device WhatsApp number
-	if cfg.AutoPeekViewOnce && details.downloadable != nil && (details.sizeBytes == 0 || details.sizeBytes <= maxBytes) {
-		id, _, data, err := m.downloadAndCache(details.downloadable, details.mimeType, details.fileName)
+	// Always try downloading ViewOnce media when SaveMedia or AutoPeek is enabled so .peek reply also recovers it later!
+	if (cfg.AutoPeekViewOnce || cfg.ViewOnceSaveMedia) && details.downloadable != nil && (details.sizeBytes == 0 || details.sizeBytes <= maxBytes) {
+		id, p, data, err := m.downloadAndCache(details.downloadable, details.mimeType, details.fileName)
 		if err != nil {
 			log.Printf("ERROR: ViewOnce download failed (id=%s, type=%s, err=%v)", v.Info.ID, details.msgType, err)
-			if cfg.ViewOnceNotify {
+			if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify {
 				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 				_ = m.SendText(ctx, target, fmt.Sprintf("[VIEWONCE]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nStatus: Gagal mengunduh media (%v)", sourceLabel, senderName, v.Info.Sender.User, details.msgType, err), "")
 				cancel()
@@ -1194,23 +1442,47 @@ func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extra
 			}
 		} else {
 			mediaID = id
+			mediaPath = p
 			mediaSize = int64(len(data))
 			mediaAvail = true
 
-			tsStr := time.UnixMilli(now).Local().Format("02 Jan 15:04")
-			caption := fmt.Sprintf("[VIEWONCE]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nWaktu: %s", sourceLabel, senderName, v.Info.Sender.User, details.msgType, tsStr)
-			if strings.TrimSpace(details.caption) != "" {
-				caption += "\nCaption: " + strings.TrimSpace(details.caption)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-			sentID, sendErr := m.SendMedia(ctx, target, data, details.mimeType, caption, details.fileName, "", nil)
-			cancel()
-			if sendErr != nil {
-				log.Printf("ERROR: ViewOnce auto-forward media failed: %v", sendErr)
-			} else {
-				m.markForwardedVO(sentID)
-				forwarded = true
-				log.Printf("ViewOnce media (%s, %d bytes) forwarded to %s (sentID=%s)", details.msgType, len(data), target, sentID)
+			// Cache into SQLite so manual .peek reply works even hours later
+			m.putCachedMessage(cachedMessage{
+				MessageID:   v.Info.ID,
+				ChatJID:     v.Info.Chat.String(),
+				SenderJID:   v.Info.Sender.String(),
+				SenderName:  senderName,
+				SourceLabel: sourceLabel,
+				MessageType: details.msgType,
+				Text:        details.text,
+				Caption:     details.caption,
+				IsGroup:     v.Info.IsGroup,
+				IsStatus:    isStatus,
+				IsFromMe:    v.Info.IsFromMe,
+				MediaID:     mediaID,
+				MediaPath:   mediaPath,
+				MimeType:    details.mimeType,
+				FileName:    details.fileName,
+				SizeBytes:   mediaSize,
+				Timestamp:   now,
+			})
+
+			if cfg.AutoPeekViewOnce {
+				tsStr := time.UnixMilli(now).Local().Format("02 Jan 15:04")
+				caption := fmt.Sprintf("[VIEWONCE]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nWaktu: %s", sourceLabel, senderName, v.Info.Sender.User, details.msgType, tsStr)
+				if strings.TrimSpace(details.caption) != "" {
+					caption += "\nCaption: " + strings.TrimSpace(details.caption)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+				sentID, sendErr := m.SendMedia(ctx, target, data, details.mimeType, caption, details.fileName, "", nil)
+				cancel()
+				if sendErr != nil {
+					log.Printf("ERROR: ViewOnce auto-forward media failed: %v", sendErr)
+				} else {
+					m.markForwardedVO(sentID)
+					forwarded = true
+					log.Printf("ViewOnce media (%s, %d bytes) forwarded to %s (sentID=%s)", details.msgType, len(data), target, sentID)
+				}
 			}
 		}
 	} else if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify {

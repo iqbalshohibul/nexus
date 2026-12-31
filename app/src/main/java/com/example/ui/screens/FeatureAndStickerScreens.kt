@@ -109,6 +109,10 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
     val busy by viewModel.stickerBusy.collectAsState()
     val sending by viewModel.stickerSending.collectAsState()
     val result by viewModel.stickerResult.collectAsState()
+    val customAudioLabel by viewModel.customAudioLabel.collectAsState()
+    val selectedEmoji by viewModel.selectedStickerEmoji.collectAsState()
+    val videoPresets by viewModel.videoPresets.collectAsState()
+    val selectedPresetId by viewModel.selectedPresetId.collectAsState()
     val selfJid by viewModel.selfJid.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
 
@@ -118,6 +122,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
     var circleCrop by remember { mutableStateOf(false) }
     var targetContact by remember { mutableStateOf("") }
     var includeCompanionAudio by remember { mutableStateOf(true) }
+    var nativeSoundSticker by remember { mutableStateOf(true) }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) viewModel.processImageUriToSticker(uri, circleCrop = circleCrop)
@@ -125,9 +130,13 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) viewModel.processVideoUriToSticker(uri, mode = s.stickerOutputMode)
     }
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) viewModel.setCustomAudioUri(uri)
+    }
 
     val previewBanner = if (LocalInspectionMode.current) painterResource(R.drawable.img_sticker_lab) else null
     val modes = listOf("AUTO", "MUTE", "AUDIO", "MP4", "SPLIT", "QUALITY")
+    val emojiOptions = listOf("🔊", "😂", "🔥", "🎵", "😎")
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -151,12 +160,12 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
             }
         }
 
-        // Interactive LIVE Sticker Lab using zero-permission Android Photo Picker
+        // Interactive LIVE Sound Sticker Lab (oktanon/stickers-audio workflow)
         item {
             NexusCard {
                 SectionHeader(
-                    "Sticker Lab (Live Engine)",
-                    "Uji langsung konversi foto/video menjadi WebP (Adaptive FPS ≤ 1 MB, monotonic timestamp, tanpa freeze)."
+                    "Sound Sticker Lab (WebP + Ogg/Opus)",
+                    "Buat stiker bersuara asli WhatsApp (EXIF sound-sha256 + Ogg/Opus hingga 60 dtk) dari Video atau Foto + File Audio."
                 )
                 Spacer(Modifier.height(10.dp))
                 SwitchSettingRow(
@@ -166,13 +175,50 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                     onCheckedChange = { circleCrop = it }
                 )
                 Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { audioPicker.launch("audio/*") },
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_custom_audio_button")
+                    ) {
+                        Icon(Icons.Outlined.AudioFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (customAudioLabel.isBlank()) "Pasang Audio Opsional" else customAudioLabel, maxLines = 1)
+                    }
+                    if (customAudioLabel.isNotBlank()) {
+                        IconButton(onClick = { viewModel.setCustomAudioUri(null) }) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Hapus audio terpilih")
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Emoji:", style = MaterialTheme.typography.labelMedium)
+                    emojiOptions.forEach { emo ->
+                        FilterChip(
+                            selected = selectedEmoji == emo,
+                            onClick = { viewModel.setStickerEmoji(emo) },
+                            label = { Text(emo) },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = {
                             imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                         },
                         enabled = !busy,
-                        modifier = Modifier.weight(1f).testTag("pick_image_sticker_button")
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_image_sticker_button")
                     ) {
                         Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -184,13 +230,38 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                         },
                         enabled = !busy,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
-                        modifier = Modifier.weight(1f).testTag("pick_video_sticker_button")
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_video_sticker_button")
                     ) {
                         Icon(Icons.Outlined.VideoFile, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Pilih Video")
                     }
                 }
+
+                if (videoPresets.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "Options Map (Resolusi × FPS)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    videoPresets.chunked(2).forEach { pair ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pair.forEach { opt ->
+                                val tag = if (opt.recommended) " ★" else ""
+                                FilterChip(
+                                    selected = selectedPresetId == opt.id,
+                                    onClick = { viewModel.reencodeVideoWithPreset(opt.id, s.stickerOutputMode) },
+                                    enabled = !busy,
+                                    label = { Text("${opt.label} (~${opt.estimatedKb}KB)$tag", maxLines = 1) },
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Spacer(Modifier.height(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -213,7 +284,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                     Spacer(Modifier.height(12.dp))
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(4.dp))
-                    Text("Memproses frame berurutan & mengoptimalkan ukuran WebP...", style = MaterialTheme.typography.labelSmall)
+                    Text("Mengonversi frame WebP + audio Ogg/Opus...", style = MaterialTheme.typography.labelSmall)
                 }
 
                 if (result != null) {
@@ -240,13 +311,13 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                                 )
                             }
                             Text(
-                                "Ukuran WebP: ${formatBytes(r.webpSizeBytes)} | ${r.frameCount} frame @ ${r.appliedFps} fps | ${r.appliedDimension}px | Q${r.appliedQuality}",
+                                "WebP: ${formatBytes(r.webpSizeBytes)} | ${r.frameCount}f @ ${r.appliedFps}fps | ${r.appliedDimension}px | Q${r.appliedQuality}",
                                 style = MaterialTheme.typography.labelSmall
                             )
                             if (r.audioPath != null && File(r.audioPath).exists()) {
                                 val audExt = File(r.audioPath).extension.uppercase()
                                 Text(
-                                    "Audio pendamping ($audExt): ${formatBytes(r.audioSizeBytes)} (${if (r.isPtt) "Voice Note Opus" else "Audio M4A"})",
+                                    "Audio ($audExt • ${r.audioDurationSec}d): ${formatBytes(r.audioSizeBytes)} ${if (!r.soundSha256.isNullOrBlank()) "• EXIF sound-sha256 OK" else ""}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.secondary
                                 )
@@ -273,15 +344,31 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                                 )
                                 if (r.audioPath != null && File(r.audioPath).exists()) {
                                     SwitchSettingRow(
-                                        title = "Sertakan Audio (Voice Note)",
-                                        description = "Kirim audio .ogg/.m4a tepat di bawah stiker WebP",
+                                        title = "Sertakan Audio",
+                                        description = "Aktifkan suara pada stiker ini",
                                         checked = includeCompanionAudio,
                                         onCheckedChange = { includeCompanionAudio = it },
                                         testTag = "switch_include_companion_audio"
                                     )
+                                    if (includeCompanionAudio && r.audioMimeType?.contains("ogg") == true) {
+                                        SwitchSettingRow(
+                                            title = "Sound Sticker Asli WhatsApp (134/1/26)",
+                                            description = "Kirim 1 gelembung stiker bersuara asli; matikan untuk Voice Note terpisah",
+                                            checked = nativeSoundSticker,
+                                            onCheckedChange = { nativeSoundSticker = it },
+                                            testTag = "switch_native_sound_sticker"
+                                        )
+                                    }
                                 }
                                 Button(
-                                    onClick = { viewModel.sendStickerToWhatsApp(r, "self", includeAudio = includeCompanionAudio) },
+                                    onClick = {
+                                        viewModel.sendStickerToWhatsApp(
+                                            r,
+                                            "self",
+                                            includeAudio = includeCompanionAudio,
+                                            nativeSoundSticker = nativeSoundSticker
+                                        )
+                                    },
                                     enabled = !sending,
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("send_sticker_self_button")
                                 ) {
@@ -306,7 +393,14 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                                         modifier = Modifier.weight(1f).testTag("sticker_target_contact_input")
                                     )
                                     FilledTonalButton(
-                                        onClick = { viewModel.sendStickerToWhatsApp(r, targetContact, includeAudio = includeCompanionAudio) },
+                                        onClick = {
+                                            viewModel.sendStickerToWhatsApp(
+                                                r,
+                                                targetContact,
+                                                includeAudio = includeCompanionAudio,
+                                                nativeSoundSticker = nativeSoundSticker
+                                            )
+                                        },
                                         enabled = !sending && targetContact.isNotBlank(),
                                         modifier = Modifier.height(54.dp).testTag("send_sticker_contact_button")
                                     ) {

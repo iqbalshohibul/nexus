@@ -369,18 +369,34 @@ class MediaProcessingEngine(private val context: Context) {
         val file: File,
         val mimeType: String,
         val sizeBytes: Long,
-        val isPtt: Boolean
+        val isPtt: Boolean,
+        val durationSeconds: Int = 1,
+        val isOggOpus: Boolean = false
     )
 
     /**
-     * Fast zero-reencode extraction of the audio track from a video file.
-     * Prefers OGG/Opus (PTT voice note) on API 29+ when source audio is Opus,
-     * otherwise writes WhatsApp-compatible M4A (AAC/MP4).
+     * Extracts audio from any video/audio file and transcodes it into WhatsApp-native
+     * `audio/ogg; codecs=opus` via [OggOpusTranscoder], falling back to raw AAC M4A only if
+     * the device lacks an Opus encoder.
      */
     suspend fun extractAudioTrack(
         inputFile: File,
         maxDurationMs: Long
     ): ExtractedAudio? = withContext(Dispatchers.IO) {
+        val oggTarget = createTempFile("stk_aud", "ogg")
+        val oggRes = OggOpusTranscoder.transcodeToOggOpus(inputFile, oggTarget, maxDurationMs)
+        if (oggRes != null && oggRes.file.exists() && oggRes.sizeBytes > 0L) {
+            return@withContext ExtractedAudio(
+                file = oggRes.file,
+                mimeType = oggRes.mimeType,
+                sizeBytes = oggRes.sizeBytes,
+                isPtt = true,
+                durationSeconds = oggRes.durationSeconds,
+                isOggOpus = true
+            )
+        }
+        oggTarget.delete()
+
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
         var muxerStarted = false
@@ -389,28 +405,26 @@ class MediaProcessingEngine(private val context: Context) {
             extractor.setDataSource(inputFile.absolutePath)
             var audioTrackIndex = -1
             var audioFormat: MediaFormat? = null
-            var audioMime = ""
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
                 if (mime.startsWith("audio/")) {
                     audioTrackIndex = i
                     audioFormat = fmt
-                    audioMime = mime.lowercase()
                     break
                 }
             }
             if (audioTrackIndex < 0 || audioFormat == null) return@withContext null
 
-            val useOggOpus = audioMime.contains("opus") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-            val (ext, formatCode, outMime, isPtt) = if (useOggOpus) {
-                Quad("ogg", MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG, "audio/ogg; codecs=opus", true)
+            val durUs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                audioFormat.getLong(MediaFormat.KEY_DURATION)
             } else {
-                Quad("m4a", MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4, "audio/mp4", false)
+                maxDurationMs * 1000L
             }
+            val durSec = kotlin.math.ceil(min(durUs, maxDurationMs * 1000L) / 1_000_000.0).toInt().coerceIn(1, 60)
 
-            outFile = createTempFile("stk_aud", ext)
-            muxer = MediaMuxer(outFile.absolutePath, formatCode)
+            outFile = createTempFile("stk_aud", "m4a")
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             extractor.selectTrack(audioTrackIndex)
             val outTrack = muxer.addTrack(audioFormat)
             muxer.start()
@@ -446,9 +460,11 @@ class MediaProcessingEngine(private val context: Context) {
             }
             ExtractedAudio(
                 file = outFile,
-                mimeType = outMime,
+                mimeType = "audio/mp4",
                 sizeBytes = outFile.length(),
-                isPtt = isPtt
+                isPtt = false,
+                durationSeconds = durSec,
+                isOggOpus = false
             )
         } catch (_: Exception) {
             outFile?.delete()
@@ -461,6 +477,4 @@ class MediaProcessingEngine(private val context: Context) {
             try { muxer?.release() } catch (_: Exception) {}
         }
     }
-
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

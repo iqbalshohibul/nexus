@@ -228,14 +228,7 @@ class CommandRouter(
                 }
             }
             "peek" -> {
-                val records = repo.viewOnceFlow.first()
-                val latest = records.firstOrNull()
-                val msg = if (latest == null) {
-                    "Belum ada event ViewOnce tercatat. Saat pesan sekali lihat masuk, media akan otomatis dikirim ke nomor WA tertaut."
-                } else {
-                    "Event ViewOnce tercatat: ${records.size}\nTerakhir: [${latest.mediaType}] ${latest.senderName} (${latest.status})\n${latest.note}"
-                }
-                Triple(true, msg, false)
+                handlePeekCommand(args, event, settings)
             }
             "ttp", "attp" -> {
                 if (args.isBlank()) return Triple(false, "Gunakan: ${settings.prefix}ttp <teks>", false)
@@ -398,36 +391,56 @@ class CommandRouter(
             }
 
             var sentStickerOk = false
+            var sentSoundSticker = false
+            val outAudioFile = result.audioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            outAudio = outAudioFile
+
+            val sendNativeSoundSticker =
+                result.isAnimated &&
+                    outAudioFile != null &&
+                    requestedMode != "MUTE" &&
+                    requestedMode != "SPLIT" &&
+                    (result.audioMimeType?.contains("ogg", ignoreCase = true) == true)
+
             if (result.webpPath != null) {
                 outWebp = File(result.webpPath)
-                val sent = backend.sendStickerFile(
-                    chatJid = event.chatJid,
-                    webpFile = outWebp,
-                    isAnimated = result.isAnimated,
-                    quotedId = event.messageId
-                )
+                val sent = if (sendNativeSoundSticker) {
+                    backend.sendStickerFile(
+                        chatJid = event.chatJid,
+                        webpFile = outWebp,
+                        isAnimated = result.isAnimated,
+                        quotedId = event.messageId,
+                        audioFile = outAudioFile,
+                        audioSeconds = result.audioDurationSec.coerceIn(1, 60),
+                        emoji = result.emoji
+                    )
+                } else {
+                    backend.sendStickerFile(
+                        chatJid = event.chatJid,
+                        webpFile = outWebp,
+                        isAnimated = result.isAnimated,
+                        quotedId = event.messageId
+                    )
+                }
                 if (!sent.ok) {
                     return false to "Stiker selesai dibuat, tetapi gagal kirim ke WA: ${sent.message}"
                 }
                 sentStickerOk = true
+                sentSoundSticker = sendNativeSoundSticker
             }
 
-            // Always send extracted companion audio (Voice Note .ogg/.m4a) right under animated WebP sticker
-            if (result.audioPath != null && requestedMode != "MUTE") {
-                val audioFile = File(result.audioPath)
-                outAudio = audioFile
-                if (audioFile.exists() && audioFile.length() > 0L) {
-                    val audioMime = result.audioMimeType ?: if (audioFile.extension == "ogg") "audio/ogg; codecs=opus" else "audio/mp4"
-                    backend.sendMediaFile(
-                        chatJid = event.chatJid,
-                        file = audioFile,
-                        mimeType = audioMime,
-                        caption = "",
-                        fileName = "sticker_audio.${audioFile.extension}",
-                        quotedId = event.messageId,
-                        isPtt = result.isPtt
-                    )
-                }
+            // Fallback separate audio Voice Note if device couldn't encode Opus OGG or SPLIT mode was chosen
+            if (!sentSoundSticker && outAudioFile != null && requestedMode != "MUTE") {
+                val audioMime = result.audioMimeType ?: if (outAudioFile.extension == "ogg") "audio/ogg; codecs=opus" else "audio/mp4"
+                backend.sendMediaFile(
+                    chatJid = event.chatJid,
+                    file = outAudioFile,
+                    mimeType = audioMime,
+                    caption = "",
+                    fileName = "sticker_audio.${outAudioFile.extension}",
+                    quotedId = event.messageId,
+                    isPtt = result.isPtt
+                )
             }
 
             // Send MP4 only when explicitly requested (MP4 / SPLIT mode)
@@ -459,6 +472,124 @@ class CommandRouter(
             outAudio?.delete()
             outMp4?.delete()
         }
+    }
+
+    private suspend fun handlePeekCommand(
+        args: String,
+        event: IncomingWaEvent,
+        settings: com.example.data.model.BotSettings
+    ): Triple<Boolean, String, Boolean> {
+        val tokens = args.trim().lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val sub = tokens.getOrNull(0).orEmpty()
+        val valArg = tokens.getOrNull(1).orEmpty()
+
+        when (sub) {
+            "auto" -> {
+                if (valArg !in setOf("on", "off")) {
+                    return Triple(false, "Gunakan: ${settings.prefix}peek auto on | off", false)
+                }
+                val enable = valArg == "on"
+                repo.updateSetting("autoPeekViewOnce", enable.toString())
+                backend.syncConfigToBackend()
+                return Triple(true, "Auto-Peek ViewOnce diatur ke ${onOff(enable)}.", false)
+            }
+            "dest" -> {
+                val destVal = when (valArg) {
+                    "owner", "self", "dm" -> ""
+                    "chat", "here" -> "chat"
+                    else -> return Triple(false, "Gunakan: ${settings.prefix}peek dest owner | chat", false)
+                }
+                repo.updateSetting("viewOnceTargetJid", destVal)
+                backend.syncConfigToBackend()
+                val label = if (destVal == "chat") "Chat Asal" else "Nomor WA Tertaut (Owner DM)"
+                return Triple(true, "Tujuan ViewOnce diatur ke: $label.", false)
+            }
+            "watch" -> {
+                if (valArg !in setOf("on", "off")) {
+                    return Triple(false, "Gunakan: ${settings.prefix}peek watch on | off", false)
+                }
+                val enable = valArg == "on"
+                repo.updateSetting("viewOnceSaveMedia", enable.toString())
+                backend.syncConfigToBackend()
+                return Triple(true, "Watch & cache media ViewOnce diatur ke ${onOff(enable)}.", false)
+            }
+        }
+
+        // Manual Reply Recovery (Al-Jin peek.js style) when replying to ViewOnce / media
+        if (event.quotedMediaId.isNotBlank() && event.chatJid != "local_console") {
+            val mime = event.quotedMimeType.ifBlank {
+                when (event.quotedMessageType) {
+                    "VIDEO" -> "video/mp4"
+                    "AUDIO" -> "audio/ogg; codecs=opus"
+                    "STICKER" -> "image/webp"
+                    else -> "image/jpeg"
+                }
+            }
+            val ext = when {
+                mime.contains("mp4") -> "mp4"
+                mime.contains("ogg") || mime.contains("opus") -> "ogg"
+                mime.contains("webp") -> "webp"
+                mime.contains("png") -> "png"
+                else -> "jpg"
+            }
+            val tmpFile = mediaEngine.createTempFile("peek_vo", ext)
+            try {
+                if (!backend.downloadCachedMedia(event.quotedMediaId, tmpFile)) {
+                    return Triple(false, "Gagal mengunduh media ViewOnce dari cache/kutipan.", false)
+                }
+                val target = when {
+                    settings.viewOnceTargetJid.equals("chat", ignoreCase = true) -> event.chatJid
+                    settings.viewOnceTargetJid.isBlank() || settings.viewOnceTargetJid.equals("owner", ignoreCase = true) ->
+                        backend.resolveSelfJid().ifBlank { "self" }
+                    else -> settings.viewOnceTargetJid
+                }
+                val caption = buildString {
+                    append("[PEEK VIEWONCE]\n")
+                    append("Chat: ${event.sourceLabel.ifBlank { event.chatJid }}\n")
+                    append("Tipe: ${event.quotedMessageType.ifBlank { "MEDIA" }}")
+                    if (event.quotedText.isNotBlank()) append("\nCaption: ${event.quotedText}")
+                }
+                val res = backend.sendMediaFile(
+                    chatJid = target,
+                    file = tmpFile,
+                    mimeType = mime,
+                    caption = caption,
+                    fileName = "peek_viewonce.$ext",
+                    quotedId = if (target == event.chatJid) event.messageId else null
+                )
+                return if (res.ok) {
+                    val alreadyInSameChat = target == event.chatJid
+                    Triple(true, "Media ViewOnce berhasil di-peek dan dikirim ke ${if (alreadyInSameChat) "chat ini" else "WA tertaut ($target)"}.", alreadyInSameChat)
+                } else {
+                    Triple(false, "Gagal mengirim hasil peek: ${res.message}", false)
+                }
+            } finally {
+                tmpFile.delete()
+            }
+        }
+
+        if (event.quotedMessageId.isNotBlank() && event.quotedMediaId.isBlank()) {
+            return Triple(
+                false,
+                "Pesan yang di-reply tidak memuat media terdekripsi (server WA mengirim <unavailable type='view_once'/> pada sesi tertaut). Pastikan watch ON sebelum ViewOnce masuk.",
+                false
+            )
+        }
+
+        val records = repo.viewOnceFlow.first()
+        val latest = records.firstOrNull()
+        val destLabel = if (settings.viewOnceTargetJid.equals("chat", true)) "Chat Asal" else "Owner DM (Self)"
+        val msg = buildString {
+            append("*PEEK / VIEWONCE STATUS*\n")
+            append("Auto-Peek: ${onOff(settings.autoPeekViewOnce)} | Watch Cache: ${onOff(settings.viewOnceSaveMedia)}\n")
+            append("Destinasi: $destLabel\n")
+            append("Tercatat: ${records.size} event\n")
+            if (latest != null) {
+                append("Terakhir: [${latest.mediaType}] ${latest.senderName} (${latest.status})\n${latest.note}\n")
+            }
+            append("\nPerintah: reply ViewOnce dg ${settings.prefix}peek, atau ${settings.prefix}peek auto on|off, ${settings.prefix}peek dest owner|chat, ${settings.prefix}peek watch on|off")
+        }
+        return Triple(true, msg, false)
     }
 
     private suspend fun recordAndReturn(

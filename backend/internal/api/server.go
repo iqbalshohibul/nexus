@@ -161,12 +161,16 @@ func (s *Server) handleSendText(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSendSticker(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ChatJID    string `json:"chatJid"`
-		WebpBase64 string `json:"webpBase64"`
-		IsAnimated bool   `json:"isAnimated"`
-		QuotedID   string `json:"quotedId"`
+		ChatJID       string `json:"chatJid"`
+		WebpBase64    string `json:"webpBase64"`
+		IsAnimated    bool   `json:"isAnimated"`
+		QuotedID      string `json:"quotedId"`
+		AudioBase64   string `json:"audioBase64"`
+		AudioMimeType string `json:"audioMimeType"`
+		AudioSeconds  uint32 `json:"audioSeconds"`
+		Emoji         string `json:"emoji"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 12<<20)).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 18<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
 		return
 	}
@@ -179,11 +183,32 @@ func (s *Server) handleSendSticker(w http.ResponseWriter, r *http.Request) {
 	if target == "" {
 		target = "self"
 	}
+
+	var audioRaw []byte
+	if strings.TrimSpace(body.AudioBase64) != "" {
+		audioRaw, _ = base64.StdEncoding.DecodeString(strings.TrimSpace(body.AudioBase64))
+	}
+
+	if len(audioRaw) > 0 {
+		if err := s.wa.SendSoundSticker(r.Context(), target, raw, audioRaw, body.AudioSeconds, body.IsAnimated, body.Emoji, body.QuotedID); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"target":      target,
+			"bytes":       len(raw),
+			"audioBytes":  len(audioRaw),
+			"soundSticker": true,
+		})
+		return
+	}
+
 	if err := s.wa.SendSticker(r.Context(), target, raw, body.IsAnimated, body.QuotedID); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "target": target, "bytes": len(raw)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "target": target, "bytes": len(raw), "soundSticker": false})
 }
 
 func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {

@@ -101,6 +101,23 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
     private val _stickerResult = MutableStateFlow<StickerJobResult?>(null)
     val stickerResult: StateFlow<StickerJobResult?> = _stickerResult.asStateFlow()
 
+    private val _customAudioUri = MutableStateFlow<Uri?>(null)
+    val customAudioUri: StateFlow<Uri?> = _customAudioUri.asStateFlow()
+
+    private val _customAudioLabel = MutableStateFlow("")
+    val customAudioLabel: StateFlow<String> = _customAudioLabel.asStateFlow()
+
+    private val _selectedStickerEmoji = MutableStateFlow("🔊")
+    val selectedStickerEmoji: StateFlow<String> = _selectedStickerEmoji.asStateFlow()
+
+    private val _videoPresets = MutableStateFlow<List<com.example.engine.media.AdaptiveFpsController.StickerPresetOption>>(emptyList())
+    val videoPresets: StateFlow<List<com.example.engine.media.AdaptiveFpsController.StickerPresetOption>> = _videoPresets.asStateFlow()
+
+    private val _selectedPresetId = MutableStateFlow<String?>(null)
+    val selectedPresetId: StateFlow<String?> = _selectedPresetId.asStateFlow()
+
+    private var lastPickedVideoUri: Uri? = null
+
     private val _aiBusy = MutableStateFlow(false)
     val aiBusy: StateFlow<Boolean> = _aiBusy.asStateFlow()
 
@@ -264,18 +281,50 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // Real Sticker Lab processing via Android Photo Picker
+    fun setCustomAudioUri(uri: Uri?) {
+        _customAudioUri.value = uri
+        if (uri == null) {
+            _customAudioLabel.value = ""
+            return
+        }
+        val name = uri.lastPathSegment?.substringAfterLast('/')?.take(36).orEmpty().ifBlank { "audio_terpilih" }
+        _customAudioLabel.value = name
+        _banner.value = ActionBanner("Audio tambahan dipilih: $name (Ogg/Opus saat proses stiker).")
+    }
+
+    fun setStickerEmoji(emoji: String) {
+        if (emoji.isNotBlank()) _selectedStickerEmoji.value = emoji.trim()
+    }
+
+    fun reencodeVideoWithPreset(presetId: String, mode: String) {
+        val uri = lastPickedVideoUri ?: return
+        _selectedPresetId.value = presetId
+        val preset = _videoPresets.value.firstOrNull { it.id == presetId }
+        processVideoUriToSticker(uri, mode = mode, presetOverride = preset)
+    }
+
+    // Real Sticker Lab processing via Android Photo Picker + optional custom audio
     fun processImageUriToSticker(uri: Uri, circleCrop: Boolean = false) {
         viewModelScope.launch {
             _stickerBusy.value = true
             _stickerResult.value = null
             var tempInput: File? = null
+            var tempAudio: File? = null
             try {
                 tempInput = mediaEngine.copyUriToTemp(uri, "src_img", "jpg")
-                val res = stickerEngine.createStaticSticker(tempInput, circleCrop = circleCrop)
+                tempAudio = _customAudioUri.value?.let { aUri ->
+                    mediaEngine.copyUriToTemp(aUri, "src_aud", "bin")
+                }
+                val res = stickerEngine.createStaticSticker(
+                    imageFile = tempInput,
+                    circleCrop = circleCrop,
+                    customAudioFile = tempAudio,
+                    emoji = _selectedStickerEmoji.value
+                )
                 _stickerResult.value = res
                 _banner.value = if (res.success) {
-                    ActionBanner("Static WebP siap: ${res.webpSizeBytes / 1024} KB (${res.appliedDimension}x${res.appliedDimension})")
+                    val audTag = if (res.soundSha256 != null) " + Sound OGG (${res.audioSizeBytes / 1024} KB)" else ""
+                    ActionBanner("Static WebP siap: ${res.webpSizeBytes / 1024} KB$audTag")
                 } else {
                     ActionBanner(res.error ?: "Gagal membuat sticker.", isError = true)
                 }
@@ -283,23 +332,51 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
                 _banner.value = ActionBanner("Gagal memproses gambar: ${e.message}", isError = true)
             } finally {
                 tempInput?.delete()
+                tempAudio?.delete()
                 _stickerBusy.value = false
                 dispatcher.refreshTelemetry()
             }
         }
     }
 
-    fun processVideoUriToSticker(uri: Uri, mode: String) {
+    fun processVideoUriToSticker(
+        uri: Uri,
+        mode: String,
+        presetOverride: com.example.engine.media.AdaptiveFpsController.StickerPresetOption? = null
+    ) {
+        lastPickedVideoUri = uri
         viewModelScope.launch {
             _stickerBusy.value = true
             _stickerResult.value = null
             var tempInput: File? = null
+            var tempAudio: File? = null
             try {
+                val s = repo.getSettings()
                 tempInput = mediaEngine.copyUriToTemp(uri, "src_vid", "mp4")
-                val res = stickerEngine.createAnimatedStickerFromVideo(tempInput, mode = mode)
+                val meta = mediaEngine.readVideoMetadata(tempInput)
+                val matrix = com.example.engine.media.AdaptiveFpsController.buildOptionsMatrix(
+                    meta = meta,
+                    maxDurationSec = s.stickerMaxDurationSec,
+                    initialQuality = s.stickerWebpQuality
+                )
+                _videoPresets.value = matrix
+                if (presetOverride != null) {
+                    _selectedPresetId.value = presetOverride.id
+                }
+                tempAudio = _customAudioUri.value?.let { aUri ->
+                    mediaEngine.copyUriToTemp(aUri, "src_aud", "bin")
+                }
+                val res = stickerEngine.createAnimatedStickerFromVideo(
+                    videoFile = tempInput,
+                    mode = mode,
+                    customAudioFile = tempAudio,
+                    overridePreset = presetOverride,
+                    emoji = _selectedStickerEmoji.value
+                )
                 _stickerResult.value = res
                 _banner.value = if (res.success) {
-                    ActionBanner("Selesai: ${res.webpSizeBytes / 1024} KB, ${res.frameCount} frame @ ${res.appliedFps}fps")
+                    val audTag = if (res.soundSha256 != null) " + OGG ${res.audioSizeBytes / 1024}KB" else ""
+                    ActionBanner("Selesai: ${res.webpSizeBytes / 1024} KB$audTag, ${res.frameCount} frame @ ${res.appliedFps}fps")
                 } else {
                     ActionBanner(res.error ?: "Gagal encoding animated WebP.", isError = true)
                 }
@@ -307,6 +384,7 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
                 _banner.value = ActionBanner("Gagal memproses video: ${e.message}", isError = true)
             } finally {
                 tempInput?.delete()
+                tempAudio?.delete()
                 _stickerBusy.value = false
                 dispatcher.refreshTelemetry()
             }
@@ -332,7 +410,12 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun sendStickerToWhatsApp(result: StickerJobResult, targetRaw: String, includeAudio: Boolean = true) {
+    fun sendStickerToWhatsApp(
+        result: StickerJobResult,
+        targetRaw: String,
+        includeAudio: Boolean = true,
+        nativeSoundSticker: Boolean = true
+    ) {
         val path = result.webpPath ?: run {
             _banner.value = ActionBanner("File stiker WebP belum tersedia.", isError = true)
             return
@@ -345,29 +428,40 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     targetRaw.trim()
                 }
-                val res = backend.sendStickerFile(target, File(path), isAnimated = result.isAnimated)
+                val audioFile = result.audioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                val isOgg = result.audioMimeType?.contains("ogg", ignoreCase = true) == true
+                val sendAsNativeSound = includeAudio && nativeSoundSticker && audioFile != null && isOgg
+
+                val res = if (sendAsNativeSound) {
+                    backend.sendStickerFile(
+                        chatJid = target,
+                        webpFile = File(path),
+                        isAnimated = result.isAnimated,
+                        audioFile = audioFile,
+                        audioSeconds = result.audioDurationSec.coerceIn(1, 60),
+                        emoji = result.emoji
+                    )
+                } else {
+                    backend.sendStickerFile(target, File(path), isAnimated = result.isAnimated)
+                }
                 if (!res.ok) {
                     repo.log("ERROR", "StickerLab", "Gagal kirim stiker ke $target: ${res.message}")
                     _banner.value = ActionBanner("Gagal kirim stiker: ${res.message}", isError = true)
                     return@launch
                 }
 
-                var audioNote = ""
-                val audioPath = result.audioPath
-                if (includeAudio && !audioPath.isNullOrBlank()) {
-                    val audioFile = File(audioPath)
-                    if (audioFile.exists() && audioFile.length() > 0L) {
-                        val mime = result.audioMimeType ?: if (audioFile.extension == "ogg") "audio/ogg; codecs=opus" else "audio/mp4"
-                        val audRes = backend.sendMediaFile(
-                            chatJid = target,
-                            file = audioFile,
-                            mimeType = mime,
-                            caption = "",
-                            fileName = "sticker_audio.${audioFile.extension}",
-                            isPtt = result.isPtt
-                        )
-                        audioNote = if (audRes.ok) " + Audio (${audioFile.extension.uppercase()})" else " (audio gagal: ${audRes.message})"
-                    }
+                var audioNote = if (sendAsNativeSound) " (Sound Sticker OGG ${audioFile!!.length() / 1024}KB)" else ""
+                if (includeAudio && !sendAsNativeSound && audioFile != null) {
+                    val mime = result.audioMimeType ?: if (audioFile.extension == "ogg") "audio/ogg; codecs=opus" else "audio/mp4"
+                    val audRes = backend.sendMediaFile(
+                        chatJid = target,
+                        file = audioFile,
+                        mimeType = mime,
+                        caption = "",
+                        fileName = "sticker_audio.${audioFile.extension}",
+                        isPtt = result.isPtt
+                    )
+                    audioNote = if (audRes.ok) " + Audio (${audioFile.extension.uppercase()})" else " (audio gagal: ${audRes.message})"
                 }
 
                 repo.log("INFO", "StickerLab", "Stiker dikirim ke $target (${result.webpSizeBytes / 1024} KB$audioNote).")

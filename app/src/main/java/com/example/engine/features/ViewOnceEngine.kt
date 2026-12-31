@@ -24,7 +24,9 @@ class ViewOnceEngine(
 
         val maxBytes = settings.viewOnceMaxSizeMb.toLong() * 1024L * 1024L
         val tooLarge = event.mediaSizeBytes > maxBytes && event.mediaSizeBytes > 0L
+        val isLockedUnavailable = event.messageType.equals("VIEW_ONCE_LOCKED", ignoreCase = true)
         val status = when {
+            isLockedUnavailable -> "UNAVAILABLE"
             event.alreadyForwarded && event.mediaAvailable -> "FORWARDED"
             !settings.autoPeekViewOnce -> "METADATA_ONLY"
             !event.mediaAvailable -> "UNAVAILABLE"
@@ -32,8 +34,11 @@ class ViewOnceEngine(
             settings.viewOnceSaveMedia -> "AVAILABLE"
             else -> "METADATA_ONLY"
         }
-        val targetDisplay = settings.viewOnceTargetJid.ifBlank {
-            backend.resolveSelfJid().ifBlank { "WA Tertaut (self)" }
+        val targetDisplay = when {
+            settings.viewOnceTargetJid.equals("chat", ignoreCase = true) -> "Chat Asal (${event.chatJid})"
+            settings.viewOnceTargetJid.isBlank() || settings.viewOnceTargetJid.equals("owner", ignoreCase = true) ->
+                backend.resolveSelfJid().ifBlank { "WA Tertaut (self)" }
+            else -> settings.viewOnceTargetJid
         }
         val sourceLabel = event.sourceLabel.ifBlank {
             when {
@@ -45,10 +50,11 @@ class ViewOnceEngine(
         val rawSender = event.senderName.ifBlank { "Pengirim" }
         val labeledSender = if (rawSender.contains(sourceLabel)) rawSender else "$rawSender [$sourceLabel]"
         val note = when {
+            isLockedUnavailable -> "[$sourceLabel] ${event.reason.ifBlank { "Diblokir server WA (<unavailable type='view_once'/>)." }}"
             event.alreadyForwarded && event.mediaAvailable ->
                 "[$sourceLabel] Media ViewOnce otomatis dikirim ke $targetDisplay."
             !settings.autoPeekViewOnce -> "[$sourceLabel] Auto-Peek nonaktif; hanya metadata dicatat."
-            !event.mediaAvailable -> "[$sourceLabel] Konten media tidak tersedia dari protokol/pengirim."
+            !event.mediaAvailable -> "[$sourceLabel] ${event.reason.ifBlank { "Konten media tidak tersedia dari protokol/pengirim." }}"
             tooLarge -> "[$sourceLabel] Ukuran melebihi batas ${settings.viewOnceMaxSizeMb} MB."
             !settings.viewOnceSaveMedia -> "[$sourceLabel] Hanya metadata dicatat (penyimpanan media dinonaktifkan)."
             else -> "[$sourceLabel] Auto-Peek aktif; media diproses untuk dikirim ke $targetDisplay."
@@ -69,11 +75,19 @@ class ViewOnceEngine(
             )
         )
 
-        repo.log("INFO", "ViewOnce", "Event ${event.messageType} dicatat ($status, sumber=$sourceLabel, target=$targetDisplay).")
+        repo.log(
+            if (isLockedUnavailable) "WARN" else "INFO",
+            "ViewOnce",
+            "Event ${event.messageType} dicatat ($status, sumber=$sourceLabel, target=$targetDisplay)."
+        )
 
-        // Send summary text only if Go backend did not already forward the actual media/summary
         if (!event.alreadyForwarded && settings.autoPeekViewOnce && settings.viewOnceNotify) {
-            val target = settings.viewOnceTargetJid.ifBlank { backend.resolveSelfJid().ifBlank { "self" } }
+            val target = when {
+                settings.viewOnceTargetJid.equals("chat", ignoreCase = true) && event.chatJid.isNotBlank() -> event.chatJid
+                settings.viewOnceTargetJid.isBlank() || settings.viewOnceTargetJid.equals("owner", ignoreCase = true) ->
+                    backend.resolveSelfJid().ifBlank { "self" }
+                else -> settings.viewOnceTargetJid
+            }
             backend.sendTextMessage(
                 target,
                 "[VIEWONCE]\nSumber: $sourceLabel\nPengirim: $rawSender\nTipe: ${event.messageType}\nStatus: $status\n$note"
