@@ -1,11 +1,28 @@
 package com.example.engine.features
 
+import android.util.Log
 import com.example.data.repository.NexusRepository
 import com.example.security.SecureKeyStore
 import com.example.security.SecurityUtils
 import com.example.security.SlidingWindowRateLimiter
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,12 +39,31 @@ data class AiReplyResult(
     val latencyMs: Long = 0L
 )
 
+private const val TAG = "AiEngine"
+private const val PRIMARY_MODEL_ID = "gemini-4-hydrogen"
+private const val FALLBACK_MODEL_ID = "gemini-3.5-flash-lite"
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded",
+)
+
 /**
- * Configurable AI Engine supporting:
- * - Google Gemini REST API (user-configured encrypted API key)
- * - Any OpenAI-compatible chat completions endpoint (user-configured encrypted API key)
- * - Per-chat Room conversation memory & reset (.resetai)
- * - Automatic fallback provider, rate limiting, timeouts, and strict zero-key logging.
+ * AI Engine backed by keyless Firebase AI Logic (Gemini with App Check attestation)
+ * as the primary provider, with automatic failover from gemini-4-hydrogen (ThinkingLevel.LOW)
+ * to gemini-3.5-flash-lite (ThinkingLevel.MINIMAL), streaming chat, Room memory,
+ * and optional OpenAI-compatible secondary provider.
  */
 class AiEngine(private val repo: NexusRepository) {
 
@@ -35,190 +71,244 @@ class AiEngine(private val repo: NexusRepository) {
     private var rateLimiter = SlidingWindowRateLimiter(10, 60_000L)
     private var lastRateLimitConfig = 10
 
-    suspend fun ask(chatJid: String, userPrompt: String, forceProvider: String? = null): AiReplyResult =
-        withContext(Dispatchers.IO) {
-            val settings = repo.getSettings()
-            if (!settings.aiEnabled) {
-                return@withContext AiReplyResult(false, "Modul AI sedang dinonaktifkan di Pengaturan Fitur.")
-            }
-            val cleanPrompt = userPrompt.trim()
-            if (cleanPrompt.isEmpty()) {
-                return@withContext AiReplyResult(false, "Masukkan pertanyaan setelah command. Contoh: .ai Jelaskan cara kerja WebP.")
-            }
+    private val systemPrompt = content {
+        text("Anda adalah asisten NEXUS WhatsApp Bot. Jawab secara ringkas, jelas, akurat, dan ramah dalam bahasa pengguna (Indonesia atau Inggris).")
+    }
 
-            if (lastRateLimitConfig != settings.aiRateLimitPerMin) {
-                lastRateLimitConfig = settings.aiRateLimitPerMin
-                rateLimiter = SlidingWindowRateLimiter(settings.aiRateLimitPerMin, 60_000L)
-            }
-            if (!rateLimiter.allow(chatJid)) {
-                return@withContext AiReplyResult(
-                    false,
-                    "Batas frekuensi AI (${settings.aiRateLimitPerMin}/menit) tercapai. Tunggu sebentar."
-                )
-            }
-
-            val geminiKey = repo.secureStore.getSecret(SecureKeyStore.KEY_GEMINI_API)
-            val customKey = repo.secureStore.getSecret(SecureKeyStore.KEY_CUSTOM_AI_API)
-            val primary = forceProvider ?: settings.aiProvider
-
-            if (geminiKey.isBlank() && customKey.isBlank()) {
-                return@withContext AiReplyResult(
-                    false,
-                    "API key AI belum diatur. Buka menu AI Settings > masukkan Gemini API Key atau OpenAI-compatible API Key (disimpan terenkripsi di perangkat)."
-                )
-            }
-
-            val history = if (settings.aiMemoryMessages > 0) {
-                repo.getChatMemory(chatJid, settings.aiMemoryMessages)
-            } else {
-                emptyList()
-            }
-
-            val start = System.currentTimeMillis()
-            val primaryRes = callProvider(primary, geminiKey, customKey, settings.aiModel, settings.aiCustomBaseUrl, settings.aiCustomModel, settings.aiTimeoutSec, history.map { it.role to it.content }, cleanPrompt)
-
-            val finalRes = if (!primaryRes.success && settings.aiFallbackEnabled) {
-                val secondary = if (primary == "GEMINI") "OPENAI_COMPAT" else "GEMINI"
-                val hasSecondaryKey = if (secondary == "GEMINI") geminiKey.isNotBlank() else customKey.isNotBlank()
-                if (hasSecondaryKey) {
-                    repo.log("WARN", "AiEngine", "Provider utama gagal, mencoba fallback ke $secondary.")
-                    callProvider(secondary, geminiKey, customKey, settings.aiModel, settings.aiCustomBaseUrl, settings.aiCustomModel, settings.aiTimeoutSec, history.map { it.role to it.content }, cleanPrompt)
-                } else {
-                    primaryRes
+    private fun createFirebaseModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            systemInstruction = systemPrompt,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
                 }
+            }
+        )
+
+    private val primaryModel by lazy {
+        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL; LOW minimizes latency safely.
+        createFirebaseModel(PRIMARY_MODEL_ID, ThinkingLevel.LOW)
+    }
+
+    private val fallbackModel by lazy {
+        createFirebaseModel(FALLBACK_MODEL_ID, ThinkingLevel.MINIMAL)
+    }
+
+    suspend fun ask(
+        chatJid: String,
+        userPrompt: String,
+        forceProvider: String? = null,
+        onStreamChunk: ((String) -> Unit)? = null
+    ): AiReplyResult {
+        val settings = repo.getSettings()
+        if (!settings.aiEnabled) {
+            return AiReplyResult(false, "Modul AI sedang dinonaktifkan di Pengaturan Fitur.")
+        }
+        val cleanPrompt = userPrompt.trim()
+        if (cleanPrompt.isEmpty()) {
+            return AiReplyResult(false, "Masukkan pertanyaan setelah command. Contoh: .ai Jelaskan cara kerja WebP.")
+        }
+
+        if (lastRateLimitConfig != settings.aiRateLimitPerMin) {
+            lastRateLimitConfig = settings.aiRateLimitPerMin
+            rateLimiter = SlidingWindowRateLimiter(settings.aiRateLimitPerMin, 60_000L)
+        }
+        if (!rateLimiter.allow(chatJid)) {
+            return AiReplyResult(
+                false,
+                "Batas frekuensi AI (${settings.aiRateLimitPerMin}/menit) tercapai. Tunggu sebentar."
+            )
+        }
+
+        val historyPairs = if (settings.aiMemoryMessages > 0) {
+            repo.getChatMemory(chatJid, settings.aiMemoryMessages).map { it.role to it.content }
+        } else {
+            emptyList()
+        }
+
+        val provider = when (forceProvider) {
+            "GEMINI", "FIREBASE_AI" -> "FIREBASE_AI"
+            "OPENAI_COMPAT" -> "OPENAI_COMPAT"
+            else -> if (settings.aiProvider == "OPENAI_COMPAT") "OPENAI_COMPAT" else "FIREBASE_AI"
+        }
+
+        val start = System.currentTimeMillis()
+        val result = if (provider == "FIREBASE_AI") {
+            callFirebaseAiStreaming(historyPairs, cleanPrompt, onStreamChunk)
+        } else {
+            val customKey = repo.secureStore.getSecret(SecureKeyStore.KEY_CUSTOM_AI_API)
+            val customRes = callOpenAiCompatible(
+                customKey = customKey,
+                customBaseUrl = settings.aiCustomBaseUrl,
+                customModel = settings.aiCustomModel,
+                timeoutSec = settings.aiTimeoutSec,
+                history = historyPairs,
+                prompt = cleanPrompt
+            )
+            if (!customRes.success && settings.aiFallbackEnabled) {
+                repo.log("WARN", "AiEngine", "Provider sekunder gagal; fallback ke Firebase AI Logic.")
+                callFirebaseAiStreaming(historyPairs, cleanPrompt, onStreamChunk)
             } else {
-                primaryRes
+                customRes
+            }
+        }
+
+        val elapsed = System.currentTimeMillis() - start
+        if (result.success && settings.aiMemoryMessages > 0) {
+            repo.appendChatMemory(chatJid, "user", cleanPrompt)
+            repo.appendChatMemory(chatJid, "model", result.text)
+        }
+        if (!result.success) {
+            repo.log("ERROR", "AiEngine", "Permintaan AI gagal: ${result.text}")
+        }
+        return result.copy(latencyMs = elapsed)
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private suspend fun callFirebaseAiStreaming(
+        historyPairs: List<Pair<String, String>>,
+        prompt: String,
+        onStreamChunk: ((String) -> Unit)?
+    ): AiReplyResult {
+        val firebaseHistory: List<Content> = historyPairs.map { (role, text) ->
+            content(if (role == "model") "model" else "user") { text(text) }
+        }
+
+        var usedModel = PRIMARY_MODEL_ID
+        return try {
+            val fullText = try {
+                withTimeout(PRIMARY_TIMEOUT_MS) {
+                    streamFromModel(primaryModel, firebaseHistory, prompt, onStreamChunk)
+                }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+                usedModel = FALLBACK_MODEL_ID
+                withTimeout(FALLBACK_TIMEOUT_MS) {
+                    streamFromModel(fallbackModel, firebaseHistory, prompt, onStreamChunk)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) {
+                    throw e
+                }
+                Log.w(TAG, "Primary model hit transient error; falling back to $FALLBACK_MODEL_ID", e)
+                usedModel = FALLBACK_MODEL_ID
+                withTimeout(FALLBACK_TIMEOUT_MS) {
+                    streamFromModel(fallbackModel, firebaseHistory, prompt, onStreamChunk)
+                }
             }
 
-            val elapsed = System.currentTimeMillis() - start
-            if (finalRes.success && settings.aiMemoryMessages > 0) {
-                repo.appendChatMemory(chatJid, "user", cleanPrompt)
-                repo.appendChatMemory(chatJid, "model", finalRes.text)
+            if (fullText.isNotBlank()) {
+                AiReplyResult(true, fullText.trim(), "FIREBASE_AI", usedModel)
+            } else {
+                AiReplyResult(false, "Gemini mengembalikan respons kosong.", "FIREBASE_AI", usedModel)
             }
-            if (!finalRes.success) {
-                // Never log keys; only sanitized error description.
-                repo.log("ERROR", "AiEngine", "Permintaan AI gagal: ${finalRes.text}")
-            }
-            finalRes.copy(latencyMs = elapsed)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Firebase AI generation timed out after fallback", e)
+            AiReplyResult(false, "Permintaan Gemini timeout. Silakan coba lagi.", "FIREBASE_AI", usedModel)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase AI generation failed", e)
+            AiReplyResult(false, e.localizedMessage ?: "Gagal memanggil Gemini via Firebase AI Logic.", "FIREBASE_AI", usedModel)
         }
+    }
+
+    private suspend fun streamFromModel(
+        model: GenerativeModel,
+        history: List<Content>,
+        prompt: String,
+        onStreamChunk: ((String) -> Unit)?
+    ): String {
+        val chat = model.startChat(history = history)
+        val buffer = StringBuilder()
+        chat.sendMessageStream(prompt).collect { chunk ->
+            val delta = chunk.text
+            if (!delta.isNullOrEmpty()) {
+                buffer.append(delta)
+                onStreamChunk?.invoke(buffer.toString())
+            }
+        }
+        return buffer.toString()
+    }
 
     suspend fun resetMemory(chatJid: String) {
         repo.resetChatMemory(chatJid)
         repo.log("INFO", "AiEngine", "Memori percakapan AI direset.")
     }
 
-    private fun callProvider(
-        provider: String,
-        geminiKey: String,
+    private suspend fun callOpenAiCompatible(
         customKey: String,
-        geminiModel: String,
         customBaseUrl: String,
         customModel: String,
         timeoutSec: Int,
         history: List<Pair<String, String>>,
         prompt: String
-    ): AiReplyResult {
+    ): AiReplyResult = withContext(Dispatchers.IO) {
+        if (customKey.isBlank()) {
+            return@withContext AiReplyResult(false, "API Key provider OpenAI-compatible belum diatur di AI Settings.")
+        }
+        val base = customBaseUrl.trim().trimEnd('/')
+        if (!SecurityUtils.isValidExternalUrl(base)) {
+            return@withContext AiReplyResult(false, "Base URL provider AI tidak valid.")
+        }
         val client = OkHttpClient.Builder()
             .connectTimeout(timeoutSec.coerceIn(5, 90).toLong(), TimeUnit.SECONDS)
             .readTimeout(timeoutSec.coerceIn(5, 90).toLong(), TimeUnit.SECONDS)
             .build()
 
-        return if (provider == "GEMINI") {
-            if (geminiKey.isBlank()) {
-                return AiReplyResult(false, "Gemini API Key belum diatur di AI Settings.")
-            }
-            val model = geminiModel.trim().ifBlank { "gemini-2.5-flash" }
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
-            val contents = JSONArray()
-            history.forEach { (role, content) ->
-                contents.put(
-                    JSONObject().apply {
-                        put("role", if (role == "model") "model" else "user")
-                        put("parts", JSONArray().put(JSONObject().put("text", content)))
-                    }
-                )
-            }
-            contents.put(
-                JSONObject().apply {
-                    put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().put("text", prompt)))
-                }
-            )
-            val bodyJson = JSONObject().put("contents", contents)
-            val req = Request.Builder()
-                .url(url)
-                .addHeader("x-goog-api-key", geminiKey)
-                .post(bodyJson.toString().toRequestBody(jsonMedia))
-                .build()
+        val messages = JSONArray()
+        history.forEach { (role, text) ->
+            messages.put(JSONObject().put("role", if (role == "model") "assistant" else "user").put("content", text))
+        }
+        messages.put(JSONObject().put("role", "user").put("content", prompt))
+        val model = customModel.trim().ifBlank { "gpt-4o-mini" }
+        val bodyJson = JSONObject()
+            .put("model", model)
+            .put("messages", messages)
+        val req = Request.Builder()
+            .url("$base/chat/completions")
+            .addHeader("Authorization", "Bearer $customKey")
+            .post(bodyJson.toString().toRequestBody(jsonMedia))
+            .build()
 
-            try {
-                client.newCall(req).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        return AiReplyResult(false, "Gemini HTTP ${resp.code}: ${extractJsonError(raw)}")
-                    }
-                    val root = JSONObject(raw)
-                    val text = root.optJSONArray("candidates")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?.optJSONObject(0)
-                        ?.optString("text")
-                        .orEmpty()
-                    if (text.isBlank()) {
-                        AiReplyResult(false, "Gemini mengembalikan respons kosong.")
-                    } else {
-                        AiReplyResult(true, text.trim(), "GEMINI", model)
-                    }
+        try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext AiReplyResult(false, "Provider HTTP ${resp.code}: ${extractJsonError(raw)}")
                 }
-            } catch (e: Exception) {
-                AiReplyResult(false, "Koneksi ke Gemini gagal: ${e.message}")
-            }
-        } else {
-            if (customKey.isBlank()) {
-                return AiReplyResult(false, "API Key provider kompatibel belum diatur di AI Settings.")
-            }
-            val base = customBaseUrl.trim().trimEnd('/')
-            if (!SecurityUtils.isValidExternalUrl(base)) {
-                return AiReplyResult(false, "Base URL provider AI tidak valid.")
-            }
-            val url = "$base/chat/completions"
-            val messages = JSONArray()
-            history.forEach { (role, content) ->
-                messages.put(JSONObject().put("role", if (role == "model") "assistant" else "user").put("content", content))
-            }
-            messages.put(JSONObject().put("role", "user").put("content", prompt))
-            val model = customModel.trim().ifBlank { "gpt-4o-mini" }
-            val bodyJson = JSONObject()
-                .put("model", model)
-                .put("messages", messages)
-            val req = Request.Builder()
-                .url(url)
-                .addHeader("Authorization", "Bearer $customKey")
-                .post(bodyJson.toString().toRequestBody(jsonMedia))
-                .build()
-
-            try {
-                client.newCall(req).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        return AiReplyResult(false, "Provider HTTP ${resp.code}: ${extractJsonError(raw)}")
-                    }
-                    val root = JSONObject(raw)
-                    val text = root.optJSONArray("choices")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("message")
-                        ?.optString("content")
-                        .orEmpty()
-                    if (text.isBlank()) {
-                        AiReplyResult(false, "Provider AI mengembalikan respons kosong.")
-                    } else {
-                        AiReplyResult(true, text.trim(), "OPENAI_COMPAT", model)
-                    }
+                val root = JSONObject(raw)
+                val text = root.optJSONArray("choices")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("message")
+                    ?.optString("content")
+                    .orEmpty()
+                if (text.isBlank()) {
+                    AiReplyResult(false, "Provider AI mengembalikan respons kosong.")
+                } else {
+                    AiReplyResult(true, text.trim(), "OPENAI_COMPAT", model)
                 }
-            } catch (e: Exception) {
-                AiReplyResult(false, "Koneksi ke provider AI gagal: ${e.message}")
             }
+        } catch (e: Exception) {
+            AiReplyResult(false, "Koneksi ke provider AI gagal: ${e.message}")
         }
     }
 

@@ -110,14 +110,11 @@ fun GroupManagementScreen(viewModel: NexusViewModel) {
 @Composable
 fun AiSettingsScreen(viewModel: NexusViewModel) {
     val s by viewModel.settings.collectAsState()
-    val hasGeminiKey by viewModel.hasGeminiKey.collectAsState()
     val hasCustomKey by viewModel.hasCustomAiKey.collectAsState()
     val busy by viewModel.aiBusy.collectAsState()
     val response by viewModel.aiResponse.collectAsState()
 
-    var geminiKeyInput by remember { mutableStateOf("") }
     var customKeyInput by remember { mutableStateOf("") }
-    var geminiModel by remember(s.aiModel) { mutableStateOf(s.aiModel) }
     var customUrl by remember(s.aiCustomBaseUrl) { mutableStateOf(s.aiCustomBaseUrl) }
     var customModel by remember(s.aiCustomModel) { mutableStateOf(s.aiCustomModel) }
     var testPrompt by remember { mutableStateOf("") }
@@ -127,107 +124,37 @@ fun AiSettingsScreen(viewModel: NexusViewModel) {
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Live Gemini Streaming Chat Console (Ready to use — NO API Key needed!)
         item {
             NexusCard {
-                SectionHeader(
-                    "Provider AI & Keamanan Kunci",
-                    "API key dienkripsi AES-256-GCM via Android Keystore dan tidak pernah dicatat di log."
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = s.aiProvider == "GEMINI",
-                        onClick = { viewModel.updateSetting("aiProvider", "GEMINI") },
-                        label = { Text("Google Gemini") },
-                        modifier = Modifier.weight(1f)
-                    )
-                    FilterChip(
-                        selected = s.aiProvider == "OPENAI_COMPAT",
-                        onClick = { viewModel.updateSetting("aiProvider", "OPENAI_COMPAT") },
-                        label = { Text("OpenAI-Compat") },
-                        modifier = Modifier.weight(1f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SectionHeader(
+                        "Gemini AI (Firebase AI Logic)",
+                        "Aktif otomatis via App Check — tidak memerlukan API key."
                     )
                 }
-
-                Spacer(Modifier.height(10.dp))
-                SecretInputField(
-                    value = geminiKeyInput,
-                    onValueChange = { geminiKeyInput = it },
-                    label = "Google Gemini API Key",
-                    placeholder = "Masukkan API key Gemini Anda",
-                    isConfigured = hasGeminiKey
-                )
-                if (geminiKeyInput.isNotBlank()) {
-                    TextButton(onClick = { viewModel.saveGeminiKey(geminiKeyInput); geminiKeyInput = "" }) {
-                        Text("Simpan Gemini Key Terenkripsi")
-                    }
-                }
-                OutlinedTextField(
-                    value = geminiModel,
-                    onValueChange = {
-                        geminiModel = it
-                        viewModel.updateSetting("aiModel", it.trim())
-                    },
-                    label = { Text("Model Gemini") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(Modifier.height(14.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(Modifier.height(14.dp))
-
-                SecretInputField(
-                    value = customKeyInput,
-                    onValueChange = { customKeyInput = it },
-                    label = "Custom / OpenAI-Compatible Key",
-                    placeholder = "Masukkan API key provider sekunder",
-                    isConfigured = hasCustomKey
-                )
-                if (customKeyInput.isNotBlank()) {
-                    TextButton(onClick = { viewModel.saveCustomAiKey(customKeyInput); customKeyInput = "" }) {
-                        Text("Simpan Custom Key Terenkripsi")
-                    }
-                }
-                OutlinedTextField(
-                    value = customUrl,
-                    onValueChange = {
-                        customUrl = it
-                        viewModel.updateSetting("aiCustomBaseUrl", it.trim())
-                    },
-                    label = { Text("Base URL OpenAI-Compatible") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = customModel,
-                    onValueChange = {
-                        customModel = it
-                        viewModel.updateSetting("aiCustomModel", it.trim())
-                    },
-                    label = { Text("Model Sekunder") },
-                    singleLine = true,
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
                     modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(Modifier.height(10.dp))
-                SwitchSettingRow("Fallback Provider Otomatis", "Beralih ke provider kedua saat utama gagal", s.aiFallbackEnabled, { viewModel.updateSetting("aiFallbackEnabled", it) })
-                SliderSettingRow("Memori Percakapan / Chat", "${s.aiMemoryMessages} pesan", s.aiMemoryMessages.toFloat(), 0f..30f, onValueChange = { viewModel.updateSetting("aiMemoryMessages", it.roundToInt()) })
-                SliderSettingRow("Rate Limit AI", "${s.aiRateLimitPerMin} req/m", s.aiRateLimitPerMin.toFloat(), 2f..30f, onValueChange = { viewModel.updateSetting("aiRateLimitPerMin", it.roundToInt()) })
-                SliderSettingRow("Timeout Request", "${s.aiTimeoutSec} detik", s.aiTimeoutSec.toFloat(), 10f..60f, onValueChange = { viewModel.updateSetting("aiTimeoutSec", it.roundToInt()) })
-            }
-        }
-
-        // Live Real AI Console
-        item {
-            NexusCard {
-                SectionHeader("Uji Koneksi AI (.ai / .gemini / .resetai)")
-                Spacer(Modifier.height(8.dp))
+                ) {
+                    Text(
+                        "Model Utama: gemini-4-hydrogen (LOW)  •  Failover: gemini-3.5-flash-lite (MINIMAL)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = testPrompt,
                     onValueChange = { testPrompt = it },
-                    label = { Text("Pertanyaan uji") },
+                    label = { Text("Tanya Gemini (.ai / .gemini)") },
                     placeholder = { Text("Apa perbedaan WebP lossy dan lossless?") },
                     modifier = Modifier.fillMaxWidth().testTag("ai_prompt_input")
                 )
@@ -238,7 +165,19 @@ fun AiSettingsScreen(viewModel: NexusViewModel) {
                         enabled = !busy && testPrompt.isNotBlank(),
                         modifier = Modifier.weight(1f).testTag("ai_send_button")
                     ) {
-                        Text(if (busy) "Memanggil API..." else "Kirim")
+                        if (busy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Streaming...")
+                        } else {
+                            Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Kirim ke Gemini")
+                        }
                     }
                     OutlinedButton(onClick = { viewModel.resetAiMemory() }) {
                         Text(".resetai")
@@ -253,6 +192,75 @@ fun AiSettingsScreen(viewModel: NexusViewModel) {
                     ) {
                         Text(response.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
                     }
+                }
+            }
+        }
+
+        // Provider Config & Optional Secondary OpenAI-Compatible Provider
+        item {
+            NexusCard {
+                SectionHeader(
+                    "Pengaturan Provider & Memori",
+                    "Firebase AI Logic aktif secara default tanpa API key."
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = s.aiProvider != "OPENAI_COMPAT",
+                        onClick = { viewModel.updateSetting("aiProvider", "FIREBASE_AI") },
+                        label = { Text("Gemini (Bawaan)") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = s.aiProvider == "OPENAI_COMPAT",
+                        onClick = { viewModel.updateSetting("aiProvider", "OPENAI_COMPAT") },
+                        label = { Text("OpenAI-Compat") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+                SwitchSettingRow("Fallback ke Gemini Otomatis", "Beralih ke Firebase AI Logic saat provider sekunder gagal", s.aiFallbackEnabled, { viewModel.updateSetting("aiFallbackEnabled", it) })
+                SliderSettingRow("Memori Percakapan / Chat", "${s.aiMemoryMessages} pesan", s.aiMemoryMessages.toFloat(), 0f..30f, onValueChange = { viewModel.updateSetting("aiMemoryMessages", it.roundToInt()) })
+                SliderSettingRow("Rate Limit AI", "${s.aiRateLimitPerMin} req/m", s.aiRateLimitPerMin.toFloat(), 2f..30f, onValueChange = { viewModel.updateSetting("aiRateLimitPerMin", it.roundToInt()) })
+
+                if (s.aiProvider == "OPENAI_COMPAT") {
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(Modifier.height(12.dp))
+                    SecretInputField(
+                        value = customKeyInput,
+                        onValueChange = { customKeyInput = it },
+                        label = "Custom / OpenAI-Compatible Key",
+                        placeholder = "Masukkan API key provider sekunder",
+                        isConfigured = hasCustomKey
+                    )
+                    if (customKeyInput.isNotBlank()) {
+                        TextButton(onClick = { viewModel.saveCustomAiKey(customKeyInput); customKeyInput = "" }) {
+                            Text("Simpan Custom Key Terenkripsi")
+                        }
+                    }
+                    OutlinedTextField(
+                        value = customUrl,
+                        onValueChange = {
+                            customUrl = it
+                            viewModel.updateSetting("aiCustomBaseUrl", it.trim())
+                        },
+                        label = { Text("Base URL OpenAI-Compatible") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = customModel,
+                        onValueChange = {
+                            customModel = it
+                            viewModel.updateSetting("aiCustomModel", it.trim())
+                        },
+                        label = { Text("Model Sekunder") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
         }

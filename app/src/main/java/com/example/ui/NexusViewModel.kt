@@ -250,8 +250,15 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
     fun testAiPrompt(prompt: String) {
         viewModelScope.launch {
             _aiBusy.value = true
+            _aiResponse.value = "Menghubungkan ke Gemini..."
             try {
-                val res = aiEngine.ask("local_console", prompt)
+                val res = aiEngine.ask(
+                    chatJid = "local_console",
+                    userPrompt = prompt,
+                    onStreamChunk = { partial ->
+                        _aiResponse.value = partial
+                    }
+                )
                 _aiResponse.value = if (res.success) {
                     "[${res.providerUsed} • ${res.modelUsed} • ${res.latencyMs}ms]\n${res.text}"
                 } else {

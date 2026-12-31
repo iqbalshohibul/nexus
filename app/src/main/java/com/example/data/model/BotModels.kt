@@ -78,14 +78,14 @@ data class BotSettings(
     val dlPinterest: Boolean = true,
     val dlDirectUrl: Boolean = true,
     // AI settings
-    val aiProvider: String = "GEMINI", // GEMINI, OPENAI_COMPAT
-    val aiModel: String = "gemini-2.5-flash",
+    val aiProvider: String = "FIREBASE_AI", // FIREBASE_AI, OPENAI_COMPAT
+    val aiModel: String = "gemini-4-hydrogen",
     val aiCustomBaseUrl: String = "https://api.openai.com/v1",
     val aiCustomModel: String = "gpt-4o-mini",
     val aiFallbackEnabled: Boolean = true,
     val aiMemoryMessages: Int = 10,
     val aiRateLimitPerMin: Int = 10,
-    val aiTimeoutSec: Int = 30,
+    val aiTimeoutSec: Int = 60,
     // Advanced settings
     val commandWorkers: Int = 4,
     val mediaWorkers: Int = 2,
@@ -156,10 +156,10 @@ object CommandCatalog {
         CommandDefinition("reddit", emptyList(), "Downloader", "Unduh media Reddit publik via provider", ".reddit <url>", requiresBackend = true),
         CommandDefinition("pinterest", emptyList(), "Downloader", "Unduh media Pinterest publik via provider", ".pinterest <url>", requiresBackend = true),
         // AI
-        CommandDefinition("ai", listOf("gemini", "chat"), "AI", "Tanya AI Assistant dengan memori percakapan", ".ai <pertanyaan>", requiresApiKey = true),
+        CommandDefinition("ai", listOf("gemini", "chat"), "AI", "Tanya Gemini (Firebase AI Logic, tanpa API key) dengan memori", ".ai <pertanyaan>"),
         CommandDefinition("resetai", emptyList(), "AI", "Reset memori percakapan AI di chat ini", ".resetai"),
-        CommandDefinition("tr", listOf("translate"), "AI", "Terjemahkan teks ke bahasa target via AI", ".tr id <teks>", requiresApiKey = true),
-        CommandDefinition("ocr", emptyList(), "AI", "Ekstraksi teks gambar (memerlukan API/backend)", ".ocr (reply gambar)", requiresApiKey = true),
+        CommandDefinition("tr", listOf("translate"), "AI", "Terjemahkan teks ke bahasa target via Gemini", ".tr id <teks>"),
+        CommandDefinition("ocr", emptyList(), "AI", "Ekstraksi teks gambar (memerlukan input media/backend)", ".ocr (reply gambar)", requiresBackend = true),
         // Utility
         CommandDefinition("tts", emptyList(), "Utility", "Sintesis teks ke suara via Android/backend", ".tts <teks>", requiresBackend = true),
         CommandDefinition("pdf", emptyList(), "Utility", "Gabungkan gambar menjadi dokumen PDF", ".pdf (reply gambar)"),

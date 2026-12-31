@@ -122,12 +122,12 @@ class NexusRobolectricIntegrationTest {
     }
 
     @Test
-    fun aiCommand_returnsHonestSetupGuidanceWhenKeyUnset() = runTest {
+    fun aiCommand_validatesEmptyPrompt() = runTest {
         val res = router.routeCommand(
             IncomingWaEvent(type = "message", chatJid = "local_console", senderJid = "u1"),
-            ".ai jelaskan WebP"
+            ".ai"
         )
         assertFalse(res.success)
-        assertTrue(res.replyText.contains("API key", ignoreCase = true))
+        assertTrue(res.replyText.contains("pertanyaan", ignoreCase = true))
     }
 }
