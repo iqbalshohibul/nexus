@@ -9,35 +9,99 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.NexusApp
 import com.example.R
+import com.example.data.model.BackendMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
- * Android 14+ compliant `dataSync` Foreground Service keeping NEXUS EventDispatcher
- * and WebSocket bridge responsive while running in the background.
+ * Android 14+ compliant `dataSync` Foreground Service keeping NEXUS EventDispatcher,
+ * WebSocket bridge, and Embedded Go Backend (`libnexusbackend.so`) responsive in the background.
  */
 class BotForegroundService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        acquireWakeLock()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = application as? NexusApp
         if (intent?.action == ACTION_STOP) {
+            app?.container?.embeddedBackendManager?.stop()
+            releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
-        val app = application as? NexusApp
-        val statusText = app?.container?.backendClient?.status?.value?.label ?: "Standby"
+
+        val container = app?.container
+        val statusText = container?.backendClient?.status?.value?.label ?: "Standby"
         startForeground(NOTIFICATION_ID, buildNotification("Status: $statusText"))
+
+        if (container != null) {
+            serviceScope.launch {
+                val settings = container.repository.getSettings()
+                if (BackendMode.fromRaw(settings.backendMode) == BackendMode.EMBEDDED) {
+                    container.embeddedBackendManager.start()
+                    val embeddedLabel = container.embeddedBackendManager.status.value.label
+                    updateNotification("WA: $statusText • Engine: $embeddedLabel")
+                } else {
+                    container.embeddedBackendManager.stop()
+                    updateNotification("WA: $statusText • Mode: External")
+                }
+            }
+        }
         return START_STICKY
     }
 
+    override fun onDestroy() {
+        releaseWakeLock()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NexusBot::BackendWakeLock").apply {
+                setReferenceCounted(false)
+                // Bounded wake lock refresh window (6 hours) to respect battery health
+                acquire(6L * 60L * 60L * 1000L)
+            }
+        } catch (_: Exception) {
+            // Wake lock optional on restricted environments
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let {
+                if (it.isHeld) it.release()
+            }
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
+    private fun updateNotification(content: String) {
+        val mgr = getSystemService(NotificationManager::class.java) ?: return
+        mgr.notify(NOTIFICATION_ID, buildNotification(content))
+    }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

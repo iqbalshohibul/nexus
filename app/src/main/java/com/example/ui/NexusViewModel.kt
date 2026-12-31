@@ -23,6 +23,7 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
     private val container = (app as NexusApp).container
     private val repo = container.repository
     private val backend = container.backendClient
+    private val embedded = container.embeddedBackendManager
     private val dispatcher = container.dispatcher
     private val stickerEngine = container.stickerEngine
     private val mediaEngine = container.mediaEngine
@@ -40,6 +41,11 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
     val pairingCode: StateFlow<String> = backend.pairingCode
     val connectedJid: StateFlow<String> = backend.connectedJid
     val lastConnectionError: StateFlow<String?> = backend.lastError
+
+    val embeddedStatus: StateFlow<EmbeddedProcessStatus> = embedded.status
+    val embeddedError: StateFlow<String?> = embedded.lastError
+    val embeddedRestartCount: StateFlow<Int> = embedded.restartCount
+    fun isEmbeddedBinaryBundled(): Boolean = embedded.isBinaryBundled()
 
     val telemetry: StateFlow<WorkerTelemetry> = dispatcher.telemetry
     val totalMessagesCount: StateFlow<Int> = repo.totalMessagesCountFlow
@@ -119,10 +125,44 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setBackendMode(mode: BackendMode) {
+        viewModelScope.launch {
+            repo.updateSetting("backendMode", mode.name)
+            if (mode == BackendMode.EMBEDDED) {
+                repo.updateSession(backendUrl = embedded.getLocalBaseUrl())
+                embedded.start()
+                _banner.value = ActionBanner("Mode Embedded aktif (tanpa Termux).")
+            } else {
+                embedded.stop()
+                _banner.value = ActionBanner("Mode External aktif (Termux / VPS).")
+            }
+        }
+    }
+
+    fun startEmbeddedBackend() {
+        embedded.start()
+    }
+
+    fun stopEmbeddedBackend() {
+        embedded.stop()
+        _banner.value = ActionBanner("Embedded backend dihentikan.")
+    }
+
+    fun checkBackendHealth(overrideUrl: String? = null) {
+        viewModelScope.launch {
+            val res = backend.healthCheck(overrideUrl)
+            _banner.value = ActionBanner("Health check: ${res.message}", isError = !res.ok)
+        }
+    }
+
     fun requestPairing(phone: String, backendUrl: String) {
         viewModelScope.launch {
             _isPairingLoading.value = true
             try {
+                val mode = BackendMode.fromRaw(repo.getSettings().backendMode)
+                if (mode == BackendMode.EMBEDDED && embedded.status.value == EmbeddedProcessStatus.STOPPED) {
+                    embedded.start()
+                }
                 val res = backend.requestPhonePairing(phone, backendUrl)
                 _banner.value = ActionBanner(res.message, isError = !res.ok)
             } finally {
@@ -134,12 +174,20 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
     fun disconnect() {
         viewModelScope.launch {
             val res = backend.disconnect()
+            if (BackendMode.fromRaw(repo.getSettings().backendMode) == BackendMode.EMBEDDED) {
+                embedded.stop()
+            }
             _banner.value = ActionBanner(res.message, isError = !res.ok)
         }
     }
 
     fun reconnect() {
         viewModelScope.launch {
+            if (BackendMode.fromRaw(repo.getSettings().backendMode) == BackendMode.EMBEDDED &&
+                embedded.status.value != EmbeddedProcessStatus.RUNNING
+            ) {
+                embedded.start()
+            }
             val res = backend.reconnect()
             _banner.value = ActionBanner(res.message, isError = !res.ok)
         }

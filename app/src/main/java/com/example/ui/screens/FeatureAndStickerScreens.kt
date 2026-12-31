@@ -43,11 +43,15 @@ fun FeatureSettingsScreen(viewModel: NexusViewModel) {
                 Spacer(Modifier.height(8.dp))
                 SwitchSettingRow("Bot Aktif (Master Switch)", "Hentikan atau jalankan pemrosesan command", s.botEnabled, { viewModel.updateSetting("botEnabled", it) }, Icons.Outlined.PowerSettingsNew, "switch_bot_master")
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SwitchSettingRow("Izinkan Command Self-Chat / Owner", "Jalankan command yang dikirim dari nomor akun bot sendiri", s.allowSelfChatCommands, { viewModel.updateSetting("allowSelfChatCommands", it) }, Icons.Outlined.AdminPanelSettings, "switch_self_chat")
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SwitchSettingRow("Sticker Engine", "Aktifkan .s, .sticker, .circle, .ttp, .meme", s.stickerEnabled, { viewModel.updateSetting("stickerEnabled", it) }, Icons.Outlined.AutoAwesome, "switch_sticker")
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SwitchSettingRow("Auto Sticker", "Deteksi otomatis gambar/video masuk tanpa prefix", s.autoSticker, { viewModel.updateSetting("autoSticker", it) }, Icons.Outlined.Bolt, "switch_auto_sticker")
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SwitchSettingRow("Anti-Delete / Ghost Mode", "Catat metadata & deteksi revoke pesan", s.antiDeleteEnabled, { viewModel.updateSetting("antiDeleteEnabled", it) }, Icons.Outlined.History, "switch_antidelete")
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                SwitchSettingRow("ViewOnce Manager", "Catat metadata ViewOnce secara sah", s.viewOnceEnabled, { viewModel.updateSetting("viewOnceEnabled", it) }, Icons.Outlined.Visibility, "switch_viewonce")
+                SwitchSettingRow("ViewOnce Manager", "Catat metadata & auto-peek ViewOnce secara sah", s.viewOnceEnabled, { viewModel.updateSetting("viewOnceEnabled", it) }, Icons.Outlined.Visibility, "switch_viewonce")
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SwitchSettingRow("Downloader Engine", "Unduh URL media legal & provider backend", s.downloaderEnabled, { viewModel.updateSetting("downloaderEnabled", it) }, Icons.Outlined.Download, "switch_downloader")
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -312,23 +316,58 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                     title = "Target Ideal Animated WebP",
                     valueLabel = "${s.stickerTargetKb} KB",
                     value = s.stickerTargetKb.toFloat(),
-                    range = 400f..950f,
+                    range = 200f..4096f,
                     onValueChange = { viewModel.updateSetting("stickerTargetKb", it.roundToInt()) }
                 )
                 SliderSettingRow(
-                    title = "Batas Maksimal WebP",
+                    title = "Batas Maksimal WebP (Kustom)",
                     valueLabel = "${s.stickerMaxKb} KB",
                     value = s.stickerMaxKb.toFloat(),
-                    range = 600f..1024f,
+                    range = 400f..5120f,
                     onValueChange = { viewModel.updateSetting("stickerMaxKb", it.roundToInt()) }
                 )
                 SliderSettingRow(
                     title = "Potong Durasi Video Maksimal",
                     valueLabel = "${s.stickerMaxDurationSec} detik",
                     value = s.stickerMaxDurationSec.toFloat(),
-                    range = 3f..12f,
-                    steps = 8,
+                    range = 2f..60f,
                     onValueChange = { viewModel.updateSetting("stickerMaxDurationSec", it.roundToInt()) }
+                )
+                SliderSettingRow(
+                    title = "Batas FPS Maksimal",
+                    valueLabel = "${s.stickerMaxFps} fps",
+                    value = s.stickerMaxFps.toFloat(),
+                    range = 4f..30f,
+                    onValueChange = { viewModel.updateSetting("stickerMaxFps", it.roundToInt()) }
+                )
+                SliderSettingRow(
+                    title = "Kualitas Kompresi WebP",
+                    valueLabel = "Q${s.stickerWebpQuality}",
+                    value = s.stickerWebpQuality.toFloat(),
+                    range = 20f..100f,
+                    onValueChange = { viewModel.updateSetting("stickerWebpQuality", it.roundToInt()) }
+                )
+                if (s.stickerMaxKb > 1024 || s.stickerMaxDurationSec > 10) {
+                    Spacer(Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "Peringatan kompatibilitas WhatsApp: stiker > 1024 KB atau > 10 detik mungkin ditolak saat dikirim sebagai stiker standar.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                SwitchSettingRow(
+                    title = "Sertakan Audio Opus (MP4 Pendamping)",
+                    description = "Simpan output MP4 bersuara untuk video dengan audio",
+                    checked = s.stickerIncludeAudioOpus,
+                    onCheckedChange = { viewModel.updateSetting("stickerIncludeAudioOpus", it) }
                 )
                 SwitchSettingRow(
                     title = "Auto-Retry 1× Parameter Lebih Ringan",

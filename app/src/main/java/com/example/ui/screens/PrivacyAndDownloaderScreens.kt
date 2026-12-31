@@ -170,6 +170,7 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
                 SectionHeader("Pengaturan ViewOnce")
                 Spacer(Modifier.height(8.dp))
                 SwitchSettingRow("ViewOnce Manager ON/OFF", "Deteksi event ViewOnce yang masuk", s.viewOnceEnabled, { viewModel.updateSetting("viewOnceEnabled", it) }, Icons.Outlined.Visibility)
+                SwitchSettingRow("Auto Peek ViewOnce", "Otomatis proses metadata & kirim ringkasan saat event diterima", s.autoPeekViewOnce, { viewModel.updateSetting("autoPeekViewOnce", it) }, Icons.Outlined.AutoMode, "switch_auto_peek_viewonce")
                 SwitchSettingRow("Notifikasi Event", "Kirim ringkasan metadata ke tujuan", s.viewOnceNotify, { viewModel.updateSetting("viewOnceNotify", it) })
                 SwitchSettingRow("Izinkan Penyimpanan Media", "Hanya jika konten tersedia secara sah & disetujui", s.viewOnceSaveMedia, { viewModel.updateSetting("viewOnceSaveMedia", it) })
                 Spacer(Modifier.height(8.dp))

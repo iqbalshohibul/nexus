@@ -95,6 +95,32 @@ class NexusCoreUnitTest {
     }
 
     @Test
+    fun adaptiveFpsController_honorsCustomLimitsBeyondDefault() {
+        val meta = VideoMetadata(
+            durationMs = 25_000L,
+            width = 720,
+            height = 720,
+            rotationDegrees = 0,
+            fps = 30f,
+            bitrateBps = 3_000_000L,
+            hasAudio = true,
+            fileSizeBytes = 9_000_000L
+        )
+        val customPlan = AdaptiveFpsController.createInitialPlan(
+            meta = meta,
+            targetKb = 2500,
+            maxKb = 3072,
+            maxDurationSec = 20,
+            maxFps = 24,
+            initialQuality = 88
+        )
+        assertEquals(20_000L, customPlan.trimDurationMs)
+        assertEquals(3072L * 1024L, customPlan.maxBytes)
+        assertEquals(88, customPlan.quality)
+        assertTrue(customPlan.targetFps in 4..24)
+    }
+
+    @Test
     fun slidingWindowRateLimiter_throttlesExcessRequests() {
         val limiter = SlidingWindowRateLimiter(maxRequests = 3, windowMs = 10_000L)
         assertTrue(limiter.allow("user1", 1_000L))

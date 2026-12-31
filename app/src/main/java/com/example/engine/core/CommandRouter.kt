@@ -46,24 +46,66 @@ class CommandRouter(
                 return CommandExecutionResult(true, true, "view_once", res)
             }
             "message" -> {
-                // Record Anti-Delete metadata FIRST so revoke never wins the race
-                antiDelete.captureMessageMetadata(event)
+                val settings = repo.getSettings()
+                if (event.isViewOnce) {
+                    val res = viewOnce.handleViewOnceEvent(event)
+                    return CommandExecutionResult(true, true, "view_once", res)
+                }
 
-                // Check group moderation rules
-                val mod = groupEngine.evaluateMessage(event)
-                if (mod.violated && event.chatJid.isNotBlank()) {
-                    backend.sendTextMessage(event.chatJid, "[MODERATION] ${mod.reason}", event.messageId)
+                // Record Anti-Delete metadata FIRST so revoke never wins the race
+                if (!event.isFromMe) {
+                    antiDelete.captureMessageMetadata(event)
+                }
+
+                // Check group moderation rules on non-owner messages
+                if (!event.isFromMe) {
+                    val mod = groupEngine.evaluateMessage(event)
+                    if (mod.violated && event.chatJid.isNotBlank()) {
+                        backend.sendTextMessage(event.chatJid, "[MODERATION] ${mod.reason}", event.messageId)
+                    }
                 }
 
                 val content = event.text.ifBlank { event.caption }.trim()
-                val settings = repo.getSettings()
-                if (!settings.botEnabled || !content.startsWith(settings.prefix)) {
+                if (!settings.botEnabled) {
+                    return null
+                }
+
+                // Honor self-chat / owner command setting and avoid replying to bot's own formatted responses
+                if (event.isFromMe) {
+                    if (!settings.allowSelfChatCommands) return null
+                    if (looksLikeBotReply(content)) return null
+                }
+
+                if (!content.startsWith(settings.prefix)) {
+                    // Auto-sticker trigger for incoming media when enabled
+                    if (settings.stickerEnabled && settings.autoSticker && !event.isFromMe &&
+                        event.messageType in setOf("IMAGE", "VIDEO")
+                    ) {
+                        repo.log("INFO", "StickerEngine", "Auto-Sticker dipicu untuk ${event.messageType} (${event.messageId}).")
+                        if (event.chatJid.isNotBlank() && event.chatJid != "local_console") {
+                            backend.sendTextMessage(
+                                event.chatJid,
+                                "Auto-Sticker mendeteksi ${event.messageType}. Gunakan Sticker Lab / ${settings.prefix}s untuk hasil kustom (${settings.stickerMaxFps}fps, Q${settings.stickerWebpQuality}).",
+                                event.messageId
+                            )
+                        }
+                        return CommandExecutionResult(true, true, "auto_sticker", "Auto-Sticker dipicu.")
+                    }
                     return null
                 }
                 return routeCommand(event, content)
             }
             else -> return null
         }
+    }
+
+    private fun looksLikeBotReply(text: String): Boolean {
+        val prefixes = listOf(
+            "[ANTI-DELETE]", "[VIEWONCE]", "[MODERATION]",
+            "*NEXUS WHATSAPP BOT*", "Pong! Latensi", "Status WA:",
+            "Auto-Sticker mendeteksi", "Uptime bot:", "Bot: ON", "Bot: OFF"
+        )
+        return prefixes.any { text.startsWith(it) }
     }
 
     suspend fun routeCommand(event: IncomingWaEvent, rawText: String): CommandExecutionResult {

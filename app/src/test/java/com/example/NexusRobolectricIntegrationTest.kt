@@ -130,4 +130,57 @@ class NexusRobolectricIntegrationTest {
         assertFalse(res.success)
         assertTrue(res.replyText.contains("pertanyaan", ignoreCase = true))
     }
+
+    @Test
+    fun commandRouter_honorsAllowSelfChatCommandsToggle() = runTest {
+        val selfMsg = IncomingWaEvent(
+            type = "message",
+            messageId = "SELF_1",
+            chatJid = "local_console",
+            senderJid = "owner_self",
+            text = ".ping",
+            isFromMe = true
+        )
+        repo.updateSetting("allowSelfChatCommands", "true")
+        val allowed = router.handleIncomingEvent(selfMsg)
+        assertNotNull(allowed)
+        assertTrue(allowed!!.success)
+
+        repo.updateSetting("allowSelfChatCommands", "false")
+        val blocked = router.handleIncomingEvent(selfMsg.copy(messageId = "SELF_2"))
+        assertNull(blocked)
+    }
+
+    @Test
+    fun viewOnceEngine_honorsAutoPeekToggle() = runTest {
+        val engine = ViewOnceEngine(repo, backend)
+        val voEvent = IncomingWaEvent(
+            type = "view_once",
+            messageId = "VO_1",
+            chatJid = "628111@s.whatsapp.net",
+            senderName = "Siti",
+            messageType = "IMAGE",
+            isViewOnce = true,
+            mediaAvailable = true,
+            mediaSizeBytes = 128_000L
+        )
+        repo.updateSetting("viewOnceEnabled", "true")
+        repo.updateSetting("autoPeekViewOnce", "false")
+        val metaOnly = engine.handleViewOnceEvent(voEvent)
+        assertTrue(metaOnly.contains("Auto-Peek nonaktif", ignoreCase = true))
+
+        repo.updateSetting("autoPeekViewOnce", "true")
+        val activeNote = engine.handleViewOnceEvent(voEvent.copy(messageId = "VO_2"))
+        assertTrue(activeNote.contains("Auto-Peek aktif", ignoreCase = true))
+    }
+
+    @Test
+    fun embeddedBackendManager_reportsUnavailableWhenBinaryMissing() {
+        val manager = EmbeddedBackendManager(context, repo)
+        assertFalse(manager.isBinaryBundled())
+        manager.start()
+        assertEquals(com.example.data.model.EmbeddedProcessStatus.UNAVAILABLE, manager.status.value)
+        assertNotNull(manager.lastError.value)
+        manager.shutdown()
+    }
 }

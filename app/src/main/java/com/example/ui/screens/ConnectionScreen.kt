@@ -26,7 +26,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.model.BackendMode
 import com.example.data.model.ConnectionStatus
+import com.example.data.model.EmbeddedProcessStatus
 import com.example.security.SecurityUtils
 import com.example.ui.NexusViewModel
 import com.example.ui.components.*
@@ -34,13 +36,20 @@ import com.example.ui.components.*
 @Composable
 fun ConnectionScreen(viewModel: NexusViewModel) {
     val context = LocalContext.current
+    val settings by viewModel.settings.collectAsState()
     val session by viewModel.session.collectAsState()
     val status by viewModel.connectionStatus.collectAsState()
+    val embeddedStatus by viewModel.embeddedStatus.collectAsState()
+    val embeddedError by viewModel.embeddedError.collectAsState()
+    val restartCount by viewModel.embeddedRestartCount.collectAsState()
     val pairingCode by viewModel.pairingCode.collectAsState()
     val connectedJid by viewModel.connectedJid.collectAsState()
     val lastError by viewModel.lastConnectionError.collectAsState()
     val isPairing by viewModel.isPairingLoading.collectAsState()
     val hasToken by viewModel.hasBackendToken.collectAsState()
+
+    val backendMode = remember(settings.backendMode) { BackendMode.fromRaw(settings.backendMode) }
+    val binaryBundled = remember { viewModel.isEmbeddedBinaryBundled() }
 
     var phoneInput by remember(session.phoneNumber) { mutableStateOf(session.phoneNumber) }
     var backendUrl by remember(session.backendUrl) { mutableStateOf(session.backendUrl.ifBlank { "http://127.0.0.1:8765" }) }
@@ -73,6 +82,7 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
             }
         }
 
+        // Connection Status + Backend Mode Selector
         item {
             NexusCard {
                 Row(
@@ -80,7 +90,7 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Status Koneksi WhatsApp", style = MaterialTheme.typography.titleSmall)
                         if (connectedJid.isNotBlank() && status == ConnectionStatus.CONNECTED) {
                             Text(
@@ -91,6 +101,110 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
                         }
                     }
                     StatusPill(status = status)
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text("Mode Backend", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = backendMode == BackendMode.EMBEDDED,
+                        onClick = { viewModel.setBackendMode(BackendMode.EMBEDDED) },
+                        label = { Text("Embedded (Tanpa Termux)") },
+                        leadingIcon = { Icon(Icons.Outlined.Memory, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.weight(1f).testTag("mode_embedded_chip")
+                    )
+                    FilterChip(
+                        selected = backendMode == BackendMode.EXTERNAL,
+                        onClick = { viewModel.setBackendMode(BackendMode.EXTERNAL) },
+                        label = { Text("External (Termux/VPS)") },
+                        leadingIcon = { Icon(Icons.Outlined.Cloud, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.weight(1f).testTag("mode_external_chip")
+                    )
+                }
+
+                if (backendMode == BackendMode.EMBEDDED) {
+                    Spacer(Modifier.height(10.dp))
+                    val badgeColor = when (embeddedStatus) {
+                        EmbeddedProcessStatus.RUNNING -> MaterialTheme.colorScheme.primary
+                        EmbeddedProcessStatus.STARTING -> MaterialTheme.colorScheme.secondary
+                        EmbeddedProcessStatus.UNAVAILABLE -> MaterialTheme.colorScheme.tertiary
+                        EmbeddedProcessStatus.ERROR -> MaterialTheme.colorScheme.error
+                        EmbeddedProcessStatus.STOPPED -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = badgeColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Engine Embedded (libnexusbackend.so)",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        if (binaryBundled) "Loopback: http://127.0.0.1:8765 • Restart: $restartCount"
+                                        else "Binary belum dibundel dalam preview APK ini",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = badgeColor.copy(alpha = 0.22f)
+                                ) {
+                                    Text(
+                                        embeddedStatus.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = badgeColor,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            if (!embeddedError.isNullOrBlank()) {
+                                Text(
+                                    embeddedError.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = badgeColor
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                FilledTonalButton(
+                                    onClick = { viewModel.startEmbeddedBackend() },
+                                    enabled = embeddedStatus != EmbeddedProcessStatus.RUNNING && embeddedStatus != EmbeddedProcessStatus.STARTING,
+                                    modifier = Modifier.weight(1f).testTag("embedded_start_button")
+                                ) {
+                                    Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Start")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.stopEmbeddedBackend() },
+                                    enabled = embeddedStatus == EmbeddedProcessStatus.RUNNING || embeddedStatus == EmbeddedProcessStatus.STARTING,
+                                    modifier = Modifier.weight(1f).testTag("embedded_stop_button")
+                                ) {
+                                    Icon(Icons.Outlined.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Stop")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.checkBackendHealth("http://127.0.0.1:8765") },
+                                    modifier = Modifier.testTag("backend_health_button")
+                                ) {
+                                    Icon(Icons.Outlined.MonitorHeart, contentDescription = "Health Check", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (!lastError.isNullOrBlank()) {
@@ -116,7 +230,7 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
             NexusCard {
                 SectionHeader(
                     "Pairing Nomor Telepon (Wajib)",
-                    "Tidak menggunakan kode pairing palsu. Kode diambil langsung dari WhatsApp Multi-Device via backend Go whatsmeow."
+                    "Tanpa kode pairing palsu. Kode diambil langsung dari WhatsApp Multi-Device via engine Go whatsmeow."
                 )
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
@@ -137,40 +251,56 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
                     modifier = Modifier.fillMaxWidth().testTag("phone_number_input")
                 )
 
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = backendUrl,
-                    onValueChange = { backendUrl = it },
-                    label = { Text("URL Backend Go whatsmeow") },
-                    placeholder = { Text("http://127.0.0.1:8765 atau https://bot.domain.com") },
-                    singleLine = true,
-                    supportingText = { Text("HTTP hanya diizinkan ke 127.0.0.1/localhost (Termux). Gunakan HTTPS untuk VPS remote.") },
-                    modifier = Modifier.fillMaxWidth().testTag("backend_url_input")
-                )
+                if (backendMode == BackendMode.EXTERNAL) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = backendUrl,
+                        onValueChange = { backendUrl = it },
+                        label = { Text("URL Backend External (Opsional)") },
+                        placeholder = { Text("http://127.0.0.1:8765 atau https://bot.domain.com") },
+                        singleLine = true,
+                        supportingText = { Text("HTTP hanya diizinkan ke 127.0.0.1/localhost. Gunakan HTTPS untuk VPS remote.") },
+                        modifier = Modifier.fillMaxWidth().testTag("backend_url_input")
+                    )
 
-                Spacer(Modifier.height(8.dp))
-                SecretInputField(
-                    value = tokenInput,
-                    onValueChange = { tokenInput = it },
-                    label = "Bearer Token Backend (Opsional)",
-                    placeholder = "Masukkan token autentikasi backend",
-                    isConfigured = hasToken
-                )
-                if (tokenInput.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    TextButton(onClick = {
-                        viewModel.saveBackendToken(tokenInput)
-                        tokenInput = ""
-                    }) {
-                        Text("Simpan Token Terenkripsi")
+                    Spacer(Modifier.height(8.dp))
+                    SecretInputField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = "Bearer Token Backend (Opsional)",
+                        placeholder = "Masukkan token autentikasi backend",
+                        isConfigured = hasToken
+                    )
+                    if (tokenInput.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(onClick = {
+                            viewModel.saveBackendToken(tokenInput)
+                            tokenInput = ""
+                        }) {
+                            Text("Simpan Token Terenkripsi")
+                        }
                     }
+                    Spacer(Modifier.height(4.dp))
+                    TextButton(onClick = { viewModel.checkBackendHealth(backendUrl) }) {
+                        Icon(Icons.Outlined.MonitorHeart, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Tes Koneksi /health")
+                    }
+                } else {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Autentikasi token loopback dibuat & dienkripsi otomatis di Android Keystore. Tidak perlu mengisi URL atau token manual.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 Spacer(Modifier.height(14.dp))
                 Button(
                     onClick = {
-                        viewModel.saveBackendUrl(backendUrl)
-                        viewModel.requestPairing(phoneInput, backendUrl)
+                        val effectiveUrl = if (backendMode == BackendMode.EMBEDDED) "http://127.0.0.1:8765" else backendUrl
+                        viewModel.saveBackendUrl(effectiveUrl)
+                        viewModel.requestPairing(phoneInput, effectiveUrl)
                     },
                     enabled = !isPairing && phoneCheck?.isValid == true,
                     modifier = Modifier.fillMaxWidth().height(50.dp).testTag("request_pairing_button")
@@ -257,19 +387,32 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
             }
         }
 
-        // Step-by-step instructions
+        // Step-by-step instructions (Standalone Single-APK default)
         item {
             NexusCard {
-                SectionHeader("Langkah Pairing Nomor Telepon")
-                Spacer(Modifier.height(10.dp))
-                val steps = listOf(
-                    "1. Jalankan backend Go whatsmeow dari folder backend/ (Termux/VPS/Docker).",
-                    "2. Masukkan nomor WhatsApp lengkap (+62...) lalu tekan Connect.",
-                    "3. Buka WhatsApp di HP > Setelan > Perangkat Tertaut.",
-                    "4. Pilih 'Tautkan dengan nomor telepon saja'.",
-                    "5. Masukkan 8 karakter kode pairing yang tampil di aplikasi.",
-                    "6. Tunggu status berubah menjadi CONNECTED (session otomatis tersimpan di SQLite backend)."
+                SectionHeader(
+                    if (backendMode == BackendMode.EMBEDDED) "Langkah Pairing Standalone (Tanpa Termux)"
+                    else "Langkah Pairing Mode External (Opsional)"
                 )
+                Spacer(Modifier.height(10.dp))
+                val steps = if (backendMode == BackendMode.EMBEDDED) {
+                    listOf(
+                        "1. Engine backend Go otomatis berjalan dari dalam APK saat mode Embedded aktif.",
+                        "2. Pastikan status engine menunjukkan RUNNING (lihat tab Logs → filter BACKEND bila error).",
+                        "3. Masukkan nomor WhatsApp lengkap (+62...) lalu tekan Connect & Minta Pairing Code.",
+                        "4. Buka WhatsApp di HP > Setelan > Perangkat Tertaut > Tautkan dengan nomor telepon.",
+                        "5. Masukkan 8 karakter kode pairing yang tampil di aplikasi.",
+                        "6. Sesi tersimpan aman di penyimpanan internal aplikasi (nexus_wa.db)."
+                    )
+                } else {
+                    listOf(
+                        "1. Gunakan mode ini hanya jika Anda menjalankan backend di VPS/Docker/Termux terpisah.",
+                        "2. Isi URL Backend (HTTPS untuk VPS, http://127.0.0.1:8765 untuk lokal) dan Bearer Token bila aktif.",
+                        "3. Tekan Tes Koneksi /health untuk memastikan server aktif.",
+                        "4. Masukkan nomor WhatsApp (+62...) lalu tekan Connect & Minta Pairing Code.",
+                        "5. Masukkan 8 karakter kode pairing di WhatsApp > Perangkat Tertaut."
+                    )
+                }
                 steps.forEach { step ->
                     Text(
                         step,

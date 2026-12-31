@@ -71,6 +71,21 @@ class SecureKeyStore(context: Context) {
 
     fun hasSecret(key: String): Boolean = getSecret(key).isNotBlank()
 
+    /**
+     * Returns the stored backend Bearer token, or generates and persists a cryptographically
+     * strong 32-byte URL-safe token on first run for authenticating the embedded local server.
+     */
+    @Synchronized
+    fun getOrCreateBackendAuthToken(): String {
+        val existing = getSecret(KEY_BACKEND_TOKEN)
+        if (existing.isNotBlank()) return existing
+        val randomBytes = ByteArray(32)
+        java.security.SecureRandom().nextBytes(randomBytes)
+        val generated = Base64.encodeToString(randomBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        putSecret(KEY_BACKEND_TOKEN, generated)
+        return generated
+    }
+
     private fun getOrCreateKey(): SecretKey? {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }

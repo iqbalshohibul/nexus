@@ -19,23 +19,31 @@ object AdaptiveFpsController {
     const val IDEAL_MAX_BYTES = 900 * 1024L
 
     private val DIMENSION_LADDER = listOf(512, 448, 384, 320, 256)
-    private val MIN_SMOOTH_FPS = 6
-    private val MAX_ALLOWED_FPS = 18
+    private val MIN_SMOOTH_FPS = 4
+    private val MAX_ALLOWED_FPS = 30
 
     /**
      * Computes the initial encoding plan before the first encode attempt.
+     * Supports custom limits beyond WhatsApp's default 1 MB / 10 s guideline when requested.
      */
     fun createInitialPlan(
         meta: VideoMetadata,
         targetKb: Int = 850,
         maxKb: Int = 1000,
         maxDurationSec: Int = 8,
+        maxFps: Int = 15,
+        initialQuality: Int = 72,
         highQualityMode: Boolean = false
     ): AdaptiveFpsPlan {
-        val safeMaxBytes = min(maxKb.toLong() * 1024L, HARD_MAX_BYTES - SAFETY_MARGIN_BYTES)
-        val safeTargetBytes = min(targetKb.toLong() * 1024L, safeMaxBytes)
+        val requestedMaxBytes = maxKb.coerceIn(300, 5120).toLong() * 1024L
+        val safeMaxBytes = if (requestedMaxBytes <= HARD_MAX_BYTES) {
+            min(requestedMaxBytes, HARD_MAX_BYTES - SAFETY_MARGIN_BYTES)
+        } else {
+            requestedMaxBytes
+        }
+        val safeTargetBytes = min(targetKb.coerceIn(200, 4096).toLong() * 1024L, safeMaxBytes)
 
-        val trimDurationMs = meta.durationMs.coerceIn(500L, maxDurationSec.coerceIn(2, 15) * 1000L)
+        val trimDurationMs = meta.durationMs.coerceIn(500L, maxDurationSec.coerceIn(2, 60) * 1000L)
         val durationSec = trimDurationMs / 1000.0
         val sourceFps = if (meta.fps in 1f..120f) meta.fps else 24f
 
@@ -44,18 +52,20 @@ object AdaptiveFpsController {
         val bpp = if (meta.bitrateBps > 0) meta.bitrateBps.toDouble() / (pixels * sourceFps) else 0.08
         val complexityFactor = bpp.coerceIn(0.05, 0.25) / 0.08
 
-        val startDim = if (highQualityMode) 512 else 512
+        val startDim = 512
         val aspect = aspectSize(meta.width, meta.height, meta.rotationDegrees, startDim)
-        val startQuality = if (highQualityMode) 76 else 68
+        val clampedQuality = initialQuality.coerceIn(20, 100)
+        val startQuality = if (highQualityMode) max(clampedQuality, 80).coerceAtMost(100) else clampedQuality
 
         // Solve initial FPS that keeps estimated size near safeTargetBytes
         val rawBudgetPerSec = safeTargetBytes / max(0.5, durationSec)
         val estimatedBytesPerFrameAtStart = estimateFrameBytes(aspect.first, aspect.second, startQuality, complexityFactor)
         val computedFps = (rawBudgetPerSec / max(1.0, estimatedBytesPerFrameAtStart)).roundToInt()
 
+        val ceilingFps = maxFps.coerceIn(MIN_SMOOTH_FPS, MAX_ALLOWED_FPS)
         val initialFps = computedFps.coerceIn(
             MIN_SMOOTH_FPS,
-            min(MAX_ALLOWED_FPS, sourceFps.roundToInt().coerceAtLeast(MIN_SMOOTH_FPS))
+            min(ceilingFps, sourceFps.roundToInt().coerceAtLeast(MIN_SMOOTH_FPS))
         )
 
         val estimatedTotal = (estimatedBytesPerFrameAtStart * initialFps * durationSec).toLong()
@@ -63,7 +73,7 @@ object AdaptiveFpsController {
             append("Durasi ${"%.1f".format(durationSec)}s, ")
             append("sumber ${sourceFps.roundToInt()}fps, ")
             append("kompleksitas ${"%.2f".format(complexityFactor)}x -> ")
-            append("${initialFps}fps @ ${aspect.first}x${aspect.second} Q$startQuality")
+            append("${initialFps}fps @ ${aspect.first}x${aspect.second} Q$startQuality (max ${safeMaxBytes / 1024}KB)")
         }
 
         return AdaptiveFpsPlan(
@@ -104,8 +114,8 @@ object AdaptiveFpsController {
             DIMENSION_LADDER.indexOfFirst { it < currentDim } != -1 && (attempt <= 4 || nextFps <= 8) -> {
                 nextDim = DIMENSION_LADDER.firstOrNull { it < currentDim } ?: 256
             }
-            nextQuality > 36 -> {
-                nextQuality = max(36, nextQuality - 12)
+            nextQuality > 28 -> {
+                nextQuality = max(28, nextQuality - 12)
             }
             nextFps > MIN_SMOOTH_FPS -> {
                 nextFps = MIN_SMOOTH_FPS
@@ -126,7 +136,7 @@ object AdaptiveFpsController {
             targetHeight = aspect.second,
             quality = nextQuality,
             estimatedBytes = max(1L, estimatedNext),
-            rationale = "Retry #$attempt: ${actualBytes / 1024}KB melebihi batas -> ${nextFps}fps @ ${aspect.first}x${aspect.second} Q$nextQuality"
+            rationale = "Retry #$attempt: ${actualBytes / 1024}KB melebihi batas ${previous.maxBytes / 1024}KB -> ${nextFps}fps @ ${aspect.first}x${aspect.second} Q$nextQuality"
         )
     }
 
@@ -141,7 +151,7 @@ object AdaptiveFpsController {
         val totalUs = safeDurationMs * 1000L
         val timestamps = mutableListOf<Long>()
         var current = 0L
-        while (current < totalUs && timestamps.size < 180) {
+        while (current < totalUs && timestamps.size < 900) {
             timestamps.add(current)
             current += frameIntervalUs
         }

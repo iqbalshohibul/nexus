@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -14,11 +17,30 @@ import (
 )
 
 func main() {
-	addr := getenv("NEXUS_BIND_ADDR", "127.0.0.1:8765")
-	dbPath := getenv("NEXUS_SESSION_DB", "file:nexus_session.db?_foreign_keys=on")
-	authToken := os.Getenv("NEXUS_API_TOKEN")
+	configureAndroidSafeDNS()
 
-	manager, err := wa.NewManager(dbPath)
+	port := getenv("PORT", "8765")
+	addr := getenv("NEXUS_BIND_ADDR", "127.0.0.1:"+port)
+	rawDBPath := getenv("DB_PATH", getenv("NEXUS_SESSION_DB", "nexus_wa.db"))
+	tempDir := getenv("TEMP_DIR", os.TempDir())
+	authToken := getenv("AUTH_TOKEN", os.Getenv("NEXUS_API_TOKEN"))
+	ffmpegPath := os.Getenv("FFMPEG_PATH")
+
+	if err := os.MkdirAll(tempDir, 0o755); err != nil {
+		log.Printf("WARN: could not create TEMP_DIR %s: %v", tempDir, err)
+	}
+	if !strings.HasPrefix(rawDBPath, "file:") {
+		if dir := filepath.Dir(rawDBPath); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o755)
+		}
+	}
+	dbDSN := normalizeSQLiteDSN(rawDBPath)
+
+	log.Printf("Booting NEXUS WA Backend (addr=%s, db=%s, temp=%s, ffmpeg_env=%v, auth_configured=%v)",
+		addr, rawDBPath, tempDir, ffmpegPath != "", authToken != "")
+
+	ctx := context.Background()
+	manager, err := wa.NewManager(ctx, dbDSN)
 	if err != nil {
 		log.Fatalf("Failed to initialize whatsmeow manager: %v", err)
 	}
@@ -32,7 +54,7 @@ func main() {
 		}
 	}
 
-	server := api.NewServer(manager, authToken)
+	server := api.NewServer(manager, authToken, tempDir, ffmpegPath)
 	httpServer := &http.Server{
 		Addr:              addr,
 		Handler:           server.Routes(),
@@ -42,7 +64,7 @@ func main() {
 	go func() {
 		log.Printf("NEXUS WhatsApp Backend listening on http://%s", addr)
 		if authToken == "" {
-			log.Println("WARN: NEXUS_API_TOKEN is empty; bind strictly to 127.0.0.1 for local Termux use.")
+			log.Println("WARN: AUTH_TOKEN is empty; bind strictly to 127.0.0.1 for local loopback use.")
 		}
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("HTTP server error: %v", err)
@@ -54,14 +76,54 @@ func main() {
 	<-sig
 
 	log.Println("Graceful shutdown initiated...")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = httpServer.Shutdown(ctx)
+	_ = httpServer.Shutdown(shutdownCtx)
 	manager.Disconnect()
 }
 
+// configureAndroidSafeDNS ensures DNS resolution works inside an Android APK sandbox
+// where /etc/resolv.conf may be absent by falling back to public DNS resolvers.
+func configureAndroidSafeDNS() {
+	if _, err := os.Stat("/etc/resolv.conf"); err == nil {
+		return
+	}
+	log.Println("INFO: /etc/resolv.conf not found (Android sandbox); enabling public DNS fallback (8.8.8.8 / 1.1.1.1).")
+	servers := []string{"8.8.8.8:53", "1.1.1.1:53", "8.8.4.4:53"}
+	dialer := &net.Dialer{Timeout: 4 * time.Second}
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var lastErr error
+			for _, srv := range servers {
+				conn, err := dialer.DialContext(ctx, "udp", srv)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+	}
+}
+
+func normalizeSQLiteDSN(raw string) string {
+	dsn := strings.TrimSpace(raw)
+	if !strings.HasPrefix(dsn, "file:") {
+		dsn = "file:" + dsn
+	}
+	if !strings.Contains(dsn, "_pragma=") && !strings.Contains(dsn, "_foreign_keys=") {
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn += sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	}
+	return dsn
+}
+
 func getenv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
 	}
 	return fallback

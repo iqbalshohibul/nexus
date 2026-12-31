@@ -29,6 +29,7 @@ data class IncomingWaEvent(
     val quotedText: String = "",
     val isGroup: Boolean = false,
     val isViewOnce: Boolean = false,
+    val isFromMe: Boolean = false,
     val isFromBotAdmin: Boolean = false,
     val isSenderAdmin: Boolean = false,
     val mediaSizeBytes: Long = 0L,
@@ -114,14 +115,20 @@ class WhatsAppBackendClient(
             return@withContext BackendResult(false, msg)
         }
 
-        val (urlOk, urlErr) = SecurityUtils.isValidBackendUrl(rawBackendUrl)
+        val settings = repo.getSettings()
+        val effectiveUrl = if (settings.backendMode == "EMBEDDED") {
+            "http://127.0.0.1:${EmbeddedBackendManager.DEFAULT_PORT}"
+        } else {
+            rawBackendUrl.trim().trimEnd('/')
+        }
+        val (urlOk, urlErr) = SecurityUtils.isValidBackendUrl(effectiveUrl)
         if (!urlOk) {
             val msg = urlErr ?: "URL backend tidak valid."
             _lastError.value = msg
             return@withContext BackendResult(false, msg)
         }
 
-        val baseUrl = rawBackendUrl.trim().trimEnd('/')
+        val baseUrl = effectiveUrl
         _status.value = ConnectionStatus.CONNECTING
         _lastError.value = null
         _pairingCode.value = ""
@@ -192,7 +199,11 @@ class WhatsAppBackendClient(
                 BackendResult(true, "Kode pairing diterima. Masukkan di WhatsApp > Perangkat Tertaut.", json)
             }
         } catch (e: Exception) {
-            val friendly = "Backend Go whatsmeow belum dapat dijangkau di $baseUrl (${e.javaClass.simpleName}). Jalankan backend dari folder backend/ lalu coba lagi."
+            val friendly = if (repo.getSettings().backendMode == "EMBEDDED") {
+                "Embedded backend belum aktif di $baseUrl (${e.javaClass.simpleName}). Pastikan APK dibangun dengan libnexusbackend.so (GitHub Actions Standalone APK), atau ubah ke mode External di bawah."
+            } else {
+                "Backend eksternal belum dapat dijangkau di $baseUrl (${e.javaClass.simpleName}). Periksa URL, port, dan token."
+            }
             _status.value = ConnectionStatus.ERROR
             _lastError.value = friendly
             repo.updateSession(status = ConnectionStatus.ERROR, lastError = friendly)
@@ -297,24 +308,61 @@ class WhatsAppBackendClient(
             put("audioOnly", audioOnly)
         })
 
+    suspend fun healthCheck(overrideBaseUrl: String? = null): BackendResult = withContext(Dispatchers.IO) {
+        val baseUrl = (overrideBaseUrl ?: resolveActiveBaseUrl()).trim().trimEnd('/')
+        val (urlOk, urlErr) = SecurityUtils.isValidBackendUrl(baseUrl)
+        if (!urlOk) return@withContext BackendResult(false, urlErr ?: "URL backend tidak valid.")
+        val req = Request.Builder().url("$baseUrl/health").get().build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext BackendResult(false, "HTTP ${resp.code}")
+                }
+                val json = if (raw.startsWith("{")) JSONObject(raw) else null
+                val connected = json?.optBoolean("connected", false) == true
+                val jid = json?.optString("jid").orEmpty()
+                BackendResult(true, if (connected) "OK (Connected: $jid)" else "OK (Standby)", json)
+            }
+        } catch (e: Exception) {
+            BackendResult(false, "Backend tidak merespons: ${e.message}")
+        }
+    }
+
     suspend fun syncConfigToBackend(): BackendResult {
         val s = repo.getSettings()
         return postBackendJson("/api/v1/config", JSONObject().apply {
             put("botEnabled", s.botEnabled)
             put("prefix", s.prefix)
+            put("allowSelfChatCommands", s.allowSelfChatCommands)
             put("antiDeleteEnabled", s.antiDeleteEnabled)
             put("viewOnceEnabled", s.viewOnceEnabled)
+            put("autoPeekViewOnce", s.autoPeekViewOnce)
             put("stickerEnabled", s.stickerEnabled)
+            put("autoSticker", s.autoSticker)
             put("downloaderEnabled", s.downloaderEnabled)
             put("groupEnabled", s.groupEnabled)
             put("aiEnabled", s.aiEnabled)
             put("stickerMaxDurationSec", s.stickerMaxDurationSec)
             put("stickerTargetKb", s.stickerTargetKb)
+            put("stickerMaxKb", s.stickerMaxKb)
+            put("stickerMaxFps", s.stickerMaxFps)
+            put("stickerWebpQuality", s.stickerWebpQuality)
+            put("stickerIncludeAudioOpus", s.stickerIncludeAudioOpus)
         })
     }
 
+    private suspend fun resolveActiveBaseUrl(): String {
+        val settings = repo.getSettings()
+        return if (settings.backendMode == "EMBEDDED") {
+            "http://127.0.0.1:${EmbeddedBackendManager.DEFAULT_PORT}"
+        } else {
+            repo.getSession().backendUrl.trim().trimEnd('/')
+        }
+    }
+
     private suspend fun postBackendJson(path: String, bodyObj: JSONObject): BackendResult = withContext(Dispatchers.IO) {
-        val baseUrl = repo.getSession().backendUrl.trim().trimEnd('/')
+        val baseUrl = resolveActiveBaseUrl()
         val (urlOk, urlErr) = SecurityUtils.isValidBackendUrl(baseUrl)
         if (!urlOk) return@withContext BackendResult(false, urlErr ?: "Backend URL belum diatur.")
 
@@ -387,6 +435,7 @@ class WhatsAppBackendClient(
                     quotedText = json.optString("quotedText"),
                     isGroup = json.optBoolean("isGroup", false),
                     isViewOnce = json.optBoolean("isViewOnce", false),
+                    isFromMe = json.optBoolean("isFromMe", false),
                     isFromBotAdmin = json.optBoolean("isFromBotAdmin", false),
                     isSenderAdmin = json.optBoolean("isSenderAdmin", false),
                     mediaSizeBytes = json.optLong("mediaSizeBytes", 0L),
@@ -442,7 +491,7 @@ class WhatsAppBackendClient(
 
     private fun authorizedRequestBuilder(url: String): Request.Builder {
         val builder = Request.Builder().url(url)
-        val token = repo.secureStore.getSecret(SecureKeyStore.KEY_BACKEND_TOKEN)
+        val token = repo.secureStore.getOrCreateBackendAuthToken()
         if (token.isNotBlank()) {
             builder.addHeader("Authorization", "Bearer $token")
         }

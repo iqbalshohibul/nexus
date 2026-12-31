@@ -24,16 +24,18 @@ class ViewOnceEngine(
         val maxBytes = settings.viewOnceMaxSizeMb.toLong() * 1024L * 1024L
         val tooLarge = event.mediaSizeBytes > maxBytes && event.mediaSizeBytes > 0L
         val status = when {
+            !settings.autoPeekViewOnce -> "METADATA_ONLY"
             !event.mediaAvailable -> "UNAVAILABLE"
             tooLarge -> "EXPIRED"
             settings.viewOnceSaveMedia -> "AVAILABLE"
-            else -> "AVAILABLE"
+            else -> "METADATA_ONLY"
         }
         val note = when {
+            !settings.autoPeekViewOnce -> "Auto-Peek nonaktif; hanya metadata dicatat."
             !event.mediaAvailable -> "Konten media tidak tersedia dari protokol/pengirim."
             tooLarge -> "Ukuran melebihi batas ${settings.viewOnceMaxSizeMb} MB."
             !settings.viewOnceSaveMedia -> "Hanya metadata dicatat (penyimpanan media dinonaktifkan)."
-            else -> "Metadata dicatat; konten diproses hanya bila tersedia secara sah."
+            else -> "Auto-Peek aktif; metadata dicatat & konten diproses hanya bila tersedia secara sah."
         }
 
         val expiresAt = System.currentTimeMillis() + settings.viewOnceRetentionDays * 86_400_000L
@@ -53,7 +55,7 @@ class ViewOnceEngine(
 
         repo.log("INFO", "ViewOnce", "Event ${event.messageType} dicatat ($status).")
 
-        if (settings.viewOnceNotify && settings.viewOnceTargetJid.isNotBlank()) {
+        if (settings.autoPeekViewOnce && settings.viewOnceNotify && settings.viewOnceTargetJid.isNotBlank()) {
             backend.sendTextMessage(
                 settings.viewOnceTargetJid,
                 "[VIEWONCE]\nPengirim: ${event.senderName}\nTipe: ${event.messageType}\nStatus: $status\n$note"

@@ -145,7 +145,11 @@ fun ActivityLogsScreen(viewModel: NexusViewModel) {
     val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     val filteredLogs = remember(logs, levelFilter) {
-        if (levelFilter == "ALL") logs else logs.filter { it.level == levelFilter }
+        when (levelFilter) {
+            "ALL" -> logs
+            "BACKEND" -> logs.filter { it.module.equals("BACKEND", ignoreCase = true) }
+            else -> logs.filter { it.level == levelFilter }
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -161,7 +165,7 @@ fun ActivityLogsScreen(viewModel: NexusViewModel) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
-                    items(listOf("ALL", "INFO", "WARN", "ERROR", "SECURITY")) { lvl ->
+                    items(listOf("ALL", "BACKEND", "INFO", "WARN", "ERROR", "SECURITY")) { lvl ->
                         FilterChip(selected = levelFilter == lvl, onClick = { levelFilter = lvl }, label = { Text(lvl) })
                     }
                 }

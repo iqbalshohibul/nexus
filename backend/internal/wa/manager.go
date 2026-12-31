@@ -2,13 +2,13 @@ package wa
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log"
 	"strings"
 	"sync"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -16,7 +16,49 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	_ "modernc.org/sqlite"
 )
+
+type BotConfig struct {
+	BotEnabled              bool   `json:"botEnabled"`
+	Prefix                  string `json:"prefix"`
+	AllowSelfChatCommands   bool   `json:"allowSelfChatCommands"`
+	AntiDeleteEnabled       bool   `json:"antiDeleteEnabled"`
+	ViewOnceEnabled         bool   `json:"viewOnceEnabled"`
+	AutoPeekViewOnce        bool   `json:"autoPeekViewOnce"`
+	StickerEnabled          bool   `json:"stickerEnabled"`
+	AutoSticker             bool   `json:"autoSticker"`
+	DownloaderEnabled       bool   `json:"downloaderEnabled"`
+	GroupEnabled            bool   `json:"groupEnabled"`
+	AiEnabled               bool   `json:"aiEnabled"`
+	StickerMaxDurationSec   int    `json:"stickerMaxDurationSec"`
+	StickerTargetKb         int    `json:"stickerTargetKb"`
+	StickerMaxKb            int    `json:"stickerMaxKb"`
+	StickerMaxFps           int    `json:"stickerMaxFps"`
+	StickerWebpQuality      int    `json:"stickerWebpQuality"`
+	StickerIncludeAudioOpus bool   `json:"stickerIncludeAudioOpus"`
+}
+
+func DefaultBotConfig() BotConfig {
+	return BotConfig{
+		BotEnabled:            true,
+		Prefix:                ".",
+		AllowSelfChatCommands: true,
+		AntiDeleteEnabled:     true,
+		ViewOnceEnabled:       true,
+		AutoPeekViewOnce:      true,
+		StickerEnabled:        true,
+		AutoSticker:           false,
+		DownloaderEnabled:     true,
+		GroupEnabled:          true,
+		AiEnabled:             true,
+		StickerMaxDurationSec: 8,
+		StickerTargetKb:       850,
+		StickerMaxKb:          1000,
+		StickerMaxFps:         15,
+		StickerWebpQuality:    72,
+	}
+}
 
 type OutgoingEvent struct {
 	Type           string `json:"type"`
@@ -30,6 +72,7 @@ type OutgoingEvent struct {
 	QuotedText     string `json:"quotedText,omitempty"`
 	IsGroup        bool   `json:"isGroup,omitempty"`
 	IsViewOnce     bool   `json:"isViewOnce,omitempty"`
+	IsFromMe       bool   `json:"isFromMe,omitempty"`
 	MediaSizeBytes int64  `json:"mediaSizeBytes,omitempty"`
 	MediaAvailable bool   `json:"mediaAvailable,omitempty"`
 	Status         string `json:"status,omitempty"`
@@ -43,30 +86,60 @@ type Manager struct {
 	client    *whatsmeow.Client
 	container *sqlstore.Container
 	mu        sync.RWMutex
+	cfgMu     sync.RWMutex
+	config    BotConfig
 	listeners map[chan OutgoingEvent]struct{}
 	listMu    sync.RWMutex
 }
 
-func NewManager(dbDSN string) (*Manager, error) {
+func NewManager(ctx context.Context, dbDSN string) (*Manager, error) {
 	dbLog := waLog.Stdout("WA-DB", "WARN", true)
-	container, err := sqlstore.New("sqlite3", dbDSN, dbLog)
+
+	db, err := sql.Open("sqlite", dbDSN)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	deviceStore, err := container.GetFirstDevice()
+	// Single writer connection prevents SQLITE_BUSY under concurrent Android background access.
+	db.SetMaxOpenConns(1)
+
+	container := sqlstore.NewWithDB(db, "sqlite", dbLog)
+	if err := container.Upgrade(ctx); err != nil {
+		_ = container.Close()
+		return nil, fmt.Errorf("upgrade sqlite schema: %w", err)
+	}
+
+	deviceStore, err := container.GetFirstDevice(ctx)
 	if err != nil {
-		return nil, err
+		_ = container.Close()
+		return nil, fmt.Errorf("get first device: %w", err)
 	}
+
 	clientLog := waLog.Stdout("WA-Client", "INFO", true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 
 	m := &Manager{
 		client:    client,
 		container: container,
+		config:    DefaultBotConfig(),
 		listeners: make(map[chan OutgoingEvent]struct{}),
 	}
 	client.AddEventHandler(m.handleWhatsAppEvent)
 	return m, nil
+}
+
+func (m *Manager) UpdateConfig(cfg BotConfig) {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+	if strings.TrimSpace(cfg.Prefix) == "" {
+		cfg.Prefix = "."
+	}
+	m.config = cfg
+}
+
+func (m *Manager) GetConfig() BotConfig {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+	return m.config
 }
 
 func (m *Manager) HasExistingSession() bool {
@@ -176,13 +249,13 @@ func (m *Manager) GroupAction(ctx context.Context, action, groupJIDStr string, t
 	}
 	switch action {
 	case "open":
-		return m.client.SetGroupAnnounce(groupJID, false)
+		return m.client.SetGroupAnnounce(ctx, groupJID, false)
 	case "close":
-		return m.client.SetGroupAnnounce(groupJID, true)
+		return m.client.SetGroupAnnounce(ctx, groupJID, true)
 	case "setname":
-		return m.client.SetGroupName(groupJID, value)
+		return m.client.SetGroupName(ctx, groupJID, value)
 	case "setdesc":
-		return m.client.SetGroupTopic(groupJID, "", "", value)
+		return m.client.SetGroupTopic(ctx, groupJID, "", "", value)
 	case "kick", "add", "promote", "demote":
 		var jids []types.JID
 		for _, t := range targets {
@@ -206,7 +279,7 @@ func (m *Manager) GroupAction(ctx context.Context, action, groupJIDStr string, t
 		case "demote":
 			waChange = whatsmeow.ParticipantChangeDemote
 		}
-		_, err := m.client.UpdateGroupParticipants(groupJID, jids, waChange)
+		_, err := m.client.UpdateGroupParticipants(ctx, groupJID, jids, waChange)
 		return err
 	default:
 		return fmt.Errorf("unsupported group action: %s", action)
@@ -259,16 +332,27 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 	if v.Message == nil {
 		return
 	}
+	cfg := m.GetConfig()
 	now := v.Info.Timestamp.UnixMilli()
+
 	// Check ProtocolMessage REVOKE (Anti-Delete)
 	if pm := v.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
+		if !cfg.AntiDeleteEnabled {
+			return
+		}
 		m.broadcast(OutgoingEvent{
 			Type:      "revoke",
 			MessageID: pm.GetKey().GetID(),
 			ChatJID:   v.Info.Chat.String(),
 			SenderJID: v.Info.Sender.String(),
+			IsFromMe:  v.Info.IsFromMe,
 			Timestamp: now,
 		})
+		return
+	}
+
+	// Filter self-chat / own messages when AllowSelfChatCommands is explicitly disabled
+	if v.Info.IsFromMe && !cfg.AllowSelfChatCommands {
 		return
 	}
 
@@ -309,6 +393,9 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 
 	evtType := "message"
 	if isViewOnce {
+		if !cfg.ViewOnceEnabled {
+			return
+		}
 		evtType = "view_once"
 	}
 
@@ -323,6 +410,7 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		Caption:        caption,
 		IsGroup:        v.Info.IsGroup,
 		IsViewOnce:     isViewOnce,
+		IsFromMe:       v.Info.IsFromMe,
 		MediaSizeBytes: mediaSize,
 		MediaAvailable: mediaAvail,
 		Timestamp:      now,

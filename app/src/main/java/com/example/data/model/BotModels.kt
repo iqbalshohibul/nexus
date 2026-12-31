@@ -30,26 +30,51 @@ enum class ConnectionStatus(val label: String) {
     }
 }
 
+enum class BackendMode(val label: String) {
+    EMBEDDED("Embedded (Tanpa Termux)"),
+    EXTERNAL("External (Termux / VPS)");
+
+    companion object {
+        fun fromRaw(raw: String): BackendMode =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: EMBEDDED
+    }
+}
+
+enum class EmbeddedProcessStatus(val label: String) {
+    STOPPED("STOPPED"),
+    STARTING("STARTING"),
+    RUNNING("RUNNING"),
+    UNAVAILABLE("BINARY MISSING"),
+    ERROR("ERROR")
+}
+
 data class BotSettings(
     // Core
     val botEnabled: Boolean = true,
+    val backendMode: String = "EMBEDDED", // EMBEDDED, EXTERNAL
+    val allowSelfChatCommands: Boolean = true,
     val prefix: String = ".",
     val ownerNumber: String = "",
     val autoReconnect: Boolean = true,
     val commandRateLimitPerMin: Int = 20,
     // Feature master toggles
     val stickerEnabled: Boolean = true,
+    val autoSticker: Boolean = false,
     val antiDeleteEnabled: Boolean = true,
-    val viewOnceEnabled: Boolean = false,
+    val viewOnceEnabled: Boolean = true,
+    val autoPeekViewOnce: Boolean = true,
     val downloaderEnabled: Boolean = true,
     val groupEnabled: Boolean = true,
     val aiEnabled: Boolean = true,
-    // Sticker settings
+    // Sticker settings (customizable — no hardcoded 1MB/10s ceiling)
     val stickerPackName: String = "NEXUS Bot",
     val stickerAuthor: String = "NEXUS MD",
     val stickerTargetKb: Int = 850,
     val stickerMaxKb: Int = 1000,
     val stickerMaxDurationSec: Int = 8,
+    val stickerMaxFps: Int = 15,
+    val stickerWebpQuality: Int = 72,
+    val stickerIncludeAudioOpus: Boolean = false,
     val stickerOutputMode: String = "AUTO", // AUTO, MUTE, AUDIO, MP4, SPLIT, QUALITY
     val stickerAutoRetry: Boolean = true,
     // Anti-Delete settings
@@ -61,7 +86,7 @@ data class BotSettings(
     val antiDeleteMaxStorageMb: Int = 250,
     // ViewOnce settings
     val viewOnceNotify: Boolean = true,
-    val viewOnceSaveMedia: Boolean = false,
+    val viewOnceSaveMedia: Boolean = true,
     val viewOnceMaxSizeMb: Int = 15,
     val viewOnceRetentionDays: Int = 3,
     val viewOnceTargetJid: String = "",

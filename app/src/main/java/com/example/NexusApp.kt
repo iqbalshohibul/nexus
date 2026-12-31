@@ -23,6 +23,7 @@ class AppContainer(app: Application) {
     val repository = NexusRepository(app, database, secureKeyStore)
     val mediaEngine = MediaProcessingEngine(app)
     val stickerEngine = StickerEngine(mediaEngine, repository)
+    val embeddedBackendManager = EmbeddedBackendManager(app, repository)
     val backendClient = WhatsAppBackendClient(repository)
     val dispatcher = EventDispatcher(repository) { mediaEngine.getCacheSizeBytes() }
     val antiDeleteEngine = AntiDeleteEngine(repository, backendClient)
@@ -54,7 +55,19 @@ class AppContainer(app: Application) {
             )
             backendClient.restorePersistedState()
             repository.runRetentionCleanup()
-            repository.log("INFO", "Core", "NEXUS Bot runtime dimulai (worker CMD=${settings.commandWorkers}, Media=${settings.mediaWorkers}).")
+            if (settings.backendMode == "EMBEDDED") {
+                embeddedBackendManager.start()
+            }
+            repository.log("INFO", "Core", "NEXUS Bot runtime dimulai (mode=${settings.backendMode}, CMD=${settings.commandWorkers}, Media=${settings.mediaWorkers}).")
+
+            // Sync settings automatically whenever WhatsApp backend reports CONNECTED
+            launch {
+                backendClient.status.collect { st ->
+                    if (st == com.example.data.model.ConnectionStatus.CONNECTED) {
+                        backendClient.syncConfigToBackend()
+                    }
+                }
+            }
 
             // Route real incoming WebSocket events into the bounded EventDispatcher
             backendClient.events.collect { event ->

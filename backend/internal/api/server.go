@@ -8,19 +8,24 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"nexus-wa-backend/internal/media"
 	"nexus-wa-backend/internal/wa"
 )
 
 type Server struct {
-	wa        *wa.Manager
-	authToken string
-	upgrader  websocket.Upgrader
+	wa         *wa.Manager
+	authToken  string
+	tempDir    string
+	ffmpegPath string
+	upgrader   websocket.Upgrader
 }
 
-func NewServer(manager *wa.Manager, authToken string) *Server {
+func NewServer(manager *wa.Manager, authToken, tempDir, ffmpegPath string) *Server {
 	return &Server{
-		wa:        manager,
-		authToken: authToken,
+		wa:         manager,
+		authToken:  authToken,
+		tempDir:    tempDir,
+		ffmpegPath: ffmpegPath,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
@@ -35,7 +40,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/disconnect", s.withAuth(s.handleDisconnect))
 	mux.HandleFunc("POST /api/v1/send/text", s.withAuth(s.handleSendText))
 	mux.HandleFunc("POST /api/v1/group/action", s.withAuth(s.handleGroupAction))
-	mux.HandleFunc("POST /api/v1/config", s.withAuth(s.handleConfig))
+	mux.HandleFunc("GET /api/v1/config", s.withAuth(s.handleGetConfig))
+	mux.HandleFunc("POST /api/v1/config", s.withAuth(s.handleUpdateConfig))
 	mux.HandleFunc("POST /api/v1/downloader/fetch", s.withAuth(s.handleDownloader))
 	mux.HandleFunc("GET /api/v1/events", s.withAuth(s.handleEventsWS))
 	return mux
@@ -56,11 +62,14 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	_, ffmpegErr := media.ResolveFFmpegPath(s.ffmpegPath)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"connected": s.wa.IsConnected(),
-		"jid":       s.wa.JIDString(),
-		"ts":        time.Now().UnixMilli(),
+		"ok":              true,
+		"connected":       s.wa.IsConnected(),
+		"jid":             s.wa.JIDString(),
+		"ffmpegAvailable": ffmpegErr == nil,
+		"config":          s.wa.GetConfig(),
+		"ts":              time.Now().UnixMilli(),
 	})
 }
 
@@ -135,13 +144,26 @@ func (s *Server) handleGroupAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.wa.GetConfig())
+}
+
+func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	cfg := s.wa.GetConfig()
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid config JSON"})
+		return
+	}
+	s.wa.UpdateConfig(cfg)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"config": s.wa.GetConfig(),
+	})
 }
 
 func (s *Server) handleDownloader(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusNotImplemented, map[string]string{
-		"error": "Configure an authorized media provider binary (e.g. yt-dlp for public non-DRM media) on the backend host.",
+		"error": "Direct media URL downloads run natively on Android. For social platform extraction, configure an authorized media provider binary on an external host.",
 	})
 }
 

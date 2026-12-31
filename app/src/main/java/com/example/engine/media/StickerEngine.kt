@@ -131,11 +131,15 @@ class StickerEngine(
         }
 
         val wantsMp4 = normalizedMode == "MP4" ||
-            (meta.hasAudio && normalizedMode in setOf("AUTO", "AUDIO", "SPLIT"))
+            (meta.hasAudio && (normalizedMode in setOf("AUTO", "AUDIO", "SPLIT") || settings.stickerIncludeAudioOpus))
         val wantsSticker = normalizedMode != "MP4"
 
         var mp4File: File? = null
         var warning: String? = null
+
+        if (settings.stickerIncludeAudioOpus && meta.hasAudio) {
+            warning = "Audio Opus disertakan melalui output MP4 pendamping karena format stiker WebP standar WhatsApp tidak mendukung audio tertanam."
+        }
 
         if (wantsMp4) {
             val candidateMp4 = media.createTempFile("stk_audio", "mp4")
@@ -147,7 +151,8 @@ class StickerEngine(
                 )
             } catch (e: Exception) {
                 candidateMp4.delete()
-                warning = "Output MP4 bersuara gagal dibuat: ${e.message}"
+                val err = "Output MP4 bersuara gagal dibuat: ${e.message}"
+                warning = if (warning == null) err else "$warning | $err"
             }
         }
 
@@ -158,6 +163,7 @@ class StickerEngine(
                 mp4SizeBytes = mp4File?.length() ?: 0L,
                 durationMs = meta.durationMs.coerceAtMost(settings.stickerMaxDurationSec * 1000L),
                 hasAudio = meta.hasAudio,
+                warning = warning,
                 error = if (mp4File == null) warning else null
             )
         }
@@ -168,6 +174,8 @@ class StickerEngine(
             targetKb = settings.stickerTargetKb,
             maxKb = settings.stickerMaxKb,
             maxDurationSec = settings.stickerMaxDurationSec,
+            maxFps = settings.stickerMaxFps,
+            initialQuality = settings.stickerWebpQuality,
             highQualityMode = highQuality
         )
 
@@ -201,15 +209,19 @@ class StickerEngine(
                     throw IllegalStateException(report.reason)
                 }
 
-                if (report.totalSizeBytes <= AdaptiveFpsController.HARD_MAX_BYTES) {
+                if (report.totalSizeBytes <= plan.maxBytes) {
                     repo.log(
                         "INFO",
                         "StickerEngine",
-                        "Animated WebP selesai: ${report.totalSizeBytes / 1024}KB, ${report.frameCount}f @ ${plan.targetFps}fps, ${plan.targetWidth}x${plan.targetHeight}"
+                        "Animated WebP selesai: ${report.totalSizeBytes / 1024}KB, ${report.frameCount}f @ ${plan.targetFps}fps, ${plan.targetWidth}x${plan.targetHeight} (batas ${plan.maxBytes / 1024}KB)"
                     )
                     if (meta.durationMs > plan.trimDurationMs) {
-                        val trimMsg = "Video dipotong ke ${plan.trimDurationMs / 1000}s agar muat <= 1 MB."
+                        val trimMsg = "Video dipotong ke ${plan.trimDurationMs / 1000}s sesuai batas durasi."
                         warning = if (warning == null) trimMsg else "$warning | $trimMsg"
+                    }
+                    if (report.totalSizeBytes > AdaptiveFpsController.HARD_MAX_BYTES || plan.trimDurationMs > 10_000L) {
+                        val compatMsg = "Peringatan kompatibilitas WhatsApp: ukuran > 1 MB atau durasi > 10 detik mungkin ditolak oleh WhatsApp."
+                        warning = if (warning == null) compatMsg else "$warning | $compatMsg"
                     }
                     return StickerJobResult(
                         success = true,
@@ -230,12 +242,13 @@ class StickerEngine(
                     )
                 }
 
-                // Over 1 MB: step down via Adaptive FPS Controller
+                // Over configured maxBytes: step down via Adaptive FPS Controller
                 attempt++
                 retried = true
                 val next = AdaptiveFpsController.stepDownPlan(plan, report.totalSizeBytes, meta, attempt)
                     ?: run {
-                        warning = "Ukuran hasil (${report.totalSizeBytes / 1024}KB) masih melebihi 1 MB pada kualitas minimum yang layak."
+                        val limitMsg = "Ukuran hasil (${report.totalSizeBytes / 1024}KB) masih melebihi batas ${plan.maxBytes / 1024}KB pada kualitas minimum."
+                        warning = if (warning == null) limitMsg else "$warning | $limitMsg"
                         return StickerJobResult(
                             success = true,
                             webpPath = outWebp.absolutePath,
@@ -260,7 +273,7 @@ class StickerEngine(
                 if (settings.stickerAutoRetry && !retried) {
                     retried = true
                     attempt++
-                    val next = AdaptiveFpsController.stepDownPlan(plan, AdaptiveFpsController.HARD_MAX_BYTES * 2, meta, attempt)
+                    val next = AdaptiveFpsController.stepDownPlan(plan, plan.maxBytes * 2, meta, attempt)
                     if (next != null) {
                         plan = next
                         continue
