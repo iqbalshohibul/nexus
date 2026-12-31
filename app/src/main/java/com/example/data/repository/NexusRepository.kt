@@ -1,0 +1,352 @@
+package com.example.data.repository
+
+import android.content.Context
+import com.example.data.local.*
+import com.example.data.model.BotSettings
+import com.example.data.model.ConnectionStatus
+import com.example.security.SecureKeyStore
+import com.example.security.SecurityUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * Single repository coordinating Room SQLite persistence, encrypted secret storage,
+ * retention cleanup, and sanitized logging.
+ */
+class NexusRepository(
+    private val context: Context,
+    private val db: NexusDatabase,
+    val secureStore: SecureKeyStore
+) {
+    private val settingsDao = db.settingsDao()
+    private val sessionDao = db.sessionDao()
+    private val messageDao = db.messageRecordDao()
+    private val viewOnceDao = db.viewOnceDao()
+    private val commandStatDao = db.commandStatDao()
+    private val jobDao = db.jobHistoryDao()
+    private val logDao = db.activityLogDao()
+    private val memoryDao = db.chatMemoryDao()
+    private val groupDao = db.groupRuleDao()
+    private val filterDao = db.antiDeleteFilterDao()
+
+    val settingsFlow: Flow<BotSettings> = settingsDao.observeAll().map { rows ->
+        mapRowsToSettings(rows.associate { it.key to it.value })
+    }
+
+    val sessionFlow: Flow<WhatsAppSessionEntity> = sessionDao.observeSession().map {
+        it ?: WhatsAppSessionEntity()
+    }
+
+    val deletedMessagesFlow: Flow<List<MessageRecordEntity>> = messageDao.observeDeleted()
+    val totalMessagesCountFlow: Flow<Int> = messageDao.observeTotalCount()
+    val deletedMessagesCountFlow: Flow<Int> = messageDao.observeDeletedCount()
+    val viewOnceFlow: Flow<List<ViewOnceRecordEntity>> = viewOnceDao.observeAll()
+    val commandStatsFlow: Flow<List<CommandStatEntity>> = commandStatDao.observeAll()
+    val totalCommandSuccessFlow: Flow<Long> = commandStatDao.observeTotalSuccess()
+    val totalCommandErrorFlow: Flow<Long> = commandStatDao.observeTotalErrors()
+    val recentJobsFlow: Flow<List<JobHistoryEntity>> = jobDao.observeRecent()
+    val recentLogsFlow: Flow<List<ActivityLogEntity>> = logDao.observeRecent()
+    val groupRulesFlow: Flow<List<GroupRuleEntity>> = groupDao.observeAll()
+    val antiDeleteFiltersFlow: Flow<List<AntiDeleteFilterEntity>> = filterDao.observeAll()
+
+    suspend fun getSettings(): BotSettings {
+        val map = settingsDao.getAll().associate { it.key to it.value }
+        return mapRowsToSettings(map)
+    }
+
+    suspend fun updateSetting(key: String, value: String) {
+        settingsDao.upsert(BotSettingEntity(key = key, value = value))
+    }
+
+    suspend fun saveSettings(settings: BotSettings) {
+        val now = System.currentTimeMillis()
+        val entries = settingsToMap(settings).map { (k, v) ->
+            BotSettingEntity(key = k, value = v, updatedAt = now)
+        }
+        settingsDao.upsertAll(entries)
+    }
+
+    suspend fun resetSettingsToDefault() {
+        settingsDao.clearAll()
+        saveSettings(BotSettings())
+        log("WARN", "Settings", "Semua pengaturan direset ke nilai default.")
+    }
+
+    suspend fun getSession(): WhatsAppSessionEntity = sessionDao.getSession() ?: WhatsAppSessionEntity()
+
+    suspend fun updateSession(
+        phoneNumber: String? = null,
+        jid: String? = null,
+        status: ConnectionStatus? = null,
+        backendUrl: String? = null,
+        pairingCode: String? = null,
+        pairingExpiresAt: Long? = null,
+        lastConnectedAt: Long? = null,
+        lastError: String? = null
+    ) {
+        val cur = getSession()
+        sessionDao.upsert(
+            cur.copy(
+                phoneNumber = phoneNumber ?: cur.phoneNumber,
+                jid = jid ?: cur.jid,
+                status = status?.name ?: cur.status,
+                backendUrl = backendUrl ?: cur.backendUrl,
+                pairingCode = pairingCode ?: cur.pairingCode,
+                pairingExpiresAt = pairingExpiresAt ?: cur.pairingExpiresAt,
+                lastConnectedAt = lastConnectedAt ?: cur.lastConnectedAt,
+                lastError = lastError ?: cur.lastError,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun saveMessageRecord(record: MessageRecordEntity) {
+        messageDao.upsert(record)
+    }
+
+    suspend fun getMessageById(messageId: String): MessageRecordEntity? = messageDao.getById(messageId)
+
+    suspend fun markMessageDeleted(messageId: String, deletedAt: Long = System.currentTimeMillis()): Boolean {
+        return messageDao.markDeleted(messageId, deletedAt) > 0
+    }
+
+    suspend fun updateMessageMedia(messageId: String, path: String?, size: Long, available: Boolean) {
+        messageDao.updateMedia(messageId, path, size, available)
+    }
+
+    suspend fun clearDeletedMessages() {
+        messageDao.clearAll()
+    }
+
+    suspend fun saveViewOnceRecord(record: ViewOnceRecordEntity) {
+        viewOnceDao.upsert(record)
+    }
+
+    suspend fun clearViewOnceRecords() {
+        viewOnceDao.clearAll()
+    }
+
+    suspend fun recordCommandStat(command: String, category: String, success: Boolean, latencyMs: Long) {
+        commandStatDao.recordExecution(command, category, success, latencyMs)
+    }
+
+    suspend fun recordJob(job: JobHistoryEntity) {
+        jobDao.upsert(job)
+    }
+
+    suspend fun clearJobs() {
+        jobDao.clearAll()
+    }
+
+    suspend fun log(level: String, module: String, rawMessage: String) {
+        val sanitized = SecurityUtils.sanitizeLog(rawMessage)
+        logDao.insert(
+            ActivityLogEntity(
+                level = level.uppercase(),
+                module = module,
+                message = sanitized
+            )
+        )
+    }
+
+    suspend fun clearLogs() {
+        logDao.clearAll()
+    }
+
+    suspend fun getChatMemory(chatJid: String, limit: Int): List<ChatMemoryEntity> {
+        return memoryDao.getRecent(chatJid, limit).reversed()
+    }
+
+    suspend fun appendChatMemory(chatJid: String, role: String, content: String) {
+        memoryDao.insert(ChatMemoryEntity(chatJid = chatJid, role = role, content = content))
+    }
+
+    suspend fun resetChatMemory(chatJid: String) {
+        memoryDao.clearChat(chatJid)
+    }
+
+    suspend fun clearAllChatMemory() {
+        memoryDao.clearAll()
+    }
+
+    suspend fun saveGroupRule(rule: GroupRuleEntity) {
+        groupDao.upsert(rule.copy(updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun getGroupRule(groupJid: String): GroupRuleEntity? = groupDao.getByJid(groupJid)
+
+    suspend fun deleteGroupRule(groupJid: String) {
+        groupDao.delete(groupJid)
+    }
+
+    suspend fun saveAntiDeleteFilter(filter: AntiDeleteFilterEntity) {
+        filterDao.upsert(filter)
+    }
+
+    suspend fun deleteAntiDeleteFilter(jid: String) {
+        filterDao.delete(jid)
+    }
+
+    /**
+     * Purges expired messages, view-once entries, jobs, and logs per retention settings.
+     */
+    suspend fun runRetentionCleanup(): Int = withContext(Dispatchers.IO) {
+        val s = getSettings()
+        val now = System.currentTimeMillis()
+        val antiDeleteCutoff = now - s.antiDeleteRetentionDays * 86_400_000L
+        val viewOnceCutoff = now - s.viewOnceRetentionDays * 86_400_000L
+        val logCutoff = now - 14L * 86_400_000L
+        var removed = 0
+        removed += messageDao.deleteOlderThan(antiDeleteCutoff)
+        removed += viewOnceDao.purgeExpired(viewOnceCutoff, now)
+        removed += jobDao.pruneOlderThan(logCutoff)
+        removed += logDao.pruneOlderThan(logCutoff)
+        removed
+    }
+
+    /**
+     * Exports non-secret bot configuration and group rules as a backup JSON file inside filesDir/exports/.
+     */
+    suspend fun exportConfigBackup(): File = withContext(Dispatchers.IO) {
+        val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
+        val file = File(exportDir, "nexus_backup_${System.currentTimeMillis()}.json")
+        val settingsObj = JSONObject()
+        settingsToMap(getSettings()).forEach { (k, v) -> settingsObj.put(k, v) }
+        val root = JSONObject().apply {
+            put("app", "NEXUS WhatsApp Bot")
+            put("schemaVersion", 1)
+            put("exportedAt", System.currentTimeMillis())
+            put("settings", settingsObj)
+            put("sessionPhoneMasked", SecurityUtils.sanitizeLog(getSession().phoneNumber))
+            put("note", "API keys and authentication tokens are intentionally excluded for security.")
+            put("stats", JSONArray())
+        }
+        file.writeText(root.toString(2))
+        log("INFO", "Backup", "Backup konfigurasi dibuat: ${file.name}")
+        file
+    }
+
+    private fun mapRowsToSettings(m: Map<String, String>): BotSettings {
+        fun b(k: String, d: Boolean) = m[k]?.toBooleanStrictOrNull() ?: d
+        fun i(k: String, d: Int) = m[k]?.toIntOrNull() ?: d
+        fun s(k: String, d: String) = m[k] ?: d
+        return BotSettings(
+            botEnabled = b("botEnabled", true),
+            prefix = s("prefix", ".").ifBlank { "." },
+            ownerNumber = s("ownerNumber", ""),
+            autoReconnect = b("autoReconnect", true),
+            commandRateLimitPerMin = i("commandRateLimitPerMin", 20).coerceIn(1, 200),
+            stickerEnabled = b("stickerEnabled", true),
+            antiDeleteEnabled = b("antiDeleteEnabled", true),
+            viewOnceEnabled = b("viewOnceEnabled", false),
+            downloaderEnabled = b("downloaderEnabled", true),
+            groupEnabled = b("groupEnabled", true),
+            aiEnabled = b("aiEnabled", true),
+            stickerPackName = s("stickerPackName", "NEXUS Bot"),
+            stickerAuthor = s("stickerAuthor", "NEXUS MD"),
+            stickerTargetKb = i("stickerTargetKb", 850).coerceIn(200, 980),
+            stickerMaxKb = i("stickerMaxKb", 1000).coerceIn(300, 1024),
+            stickerMaxDurationSec = i("stickerMaxDurationSec", 8).coerceIn(2, 15),
+            stickerOutputMode = s("stickerOutputMode", "AUTO"),
+            stickerAutoRetry = b("stickerAutoRetry", true),
+            antiDeletePrivate = b("antiDeletePrivate", true),
+            antiDeleteGroup = b("antiDeleteGroup", true),
+            antiDeleteSaveMedia = b("antiDeleteSaveMedia", true),
+            antiDeleteTargetJid = s("antiDeleteTargetJid", ""),
+            antiDeleteRetentionDays = i("antiDeleteRetentionDays", 7).coerceIn(1, 90),
+            antiDeleteMaxStorageMb = i("antiDeleteMaxStorageMb", 250).coerceIn(20, 2000),
+            viewOnceNotify = b("viewOnceNotify", true),
+            viewOnceSaveMedia = b("viewOnceSaveMedia", false),
+            viewOnceMaxSizeMb = i("viewOnceMaxSizeMb", 15).coerceIn(1, 100),
+            viewOnceRetentionDays = i("viewOnceRetentionDays", 3).coerceIn(1, 30),
+            viewOnceTargetJid = s("viewOnceTargetJid", ""),
+            downloaderMaxSizeMb = i("downloaderMaxSizeMb", 50).coerceIn(5, 250),
+            downloaderTimeoutSec = i("downloaderTimeoutSec", 45).coerceIn(10, 180),
+            downloaderEndpointUrl = s("downloaderEndpointUrl", ""),
+            dlYoutube = b("dlYoutube", true),
+            dlTiktok = b("dlTiktok", true),
+            dlInstagram = b("dlInstagram", true),
+            dlFacebook = b("dlFacebook", true),
+            dlTwitter = b("dlTwitter", true),
+            dlReddit = b("dlReddit", true),
+            dlPinterest = b("dlPinterest", true),
+            dlDirectUrl = b("dlDirectUrl", true),
+            aiProvider = s("aiProvider", "GEMINI"),
+            aiModel = s("aiModel", "gemini-2.5-flash"),
+            aiCustomBaseUrl = s("aiCustomBaseUrl", "https://api.openai.com/v1"),
+            aiCustomModel = s("aiCustomModel", "gpt-4o-mini"),
+            aiFallbackEnabled = b("aiFallbackEnabled", true),
+            aiMemoryMessages = i("aiMemoryMessages", 10).coerceIn(0, 40),
+            aiRateLimitPerMin = i("aiRateLimitPerMin", 10).coerceIn(1, 60),
+            aiTimeoutSec = i("aiTimeoutSec", 30).coerceIn(5, 90),
+            commandWorkers = i("commandWorkers", 4).coerceIn(1, 12),
+            mediaWorkers = i("mediaWorkers", 2).coerceIn(1, 6),
+            queueCapacity = i("queueCapacity", 128).coerceIn(16, 1024),
+            maxRetries = i("maxRetries", 1).coerceIn(0, 3),
+            logLevel = s("logLevel", "INFO"),
+            darkTheme = b("darkTheme", true)
+        )
+    }
+
+    private fun settingsToMap(st: BotSettings): Map<String, String> = mapOf(
+        "botEnabled" to st.botEnabled.toString(),
+        "prefix" to st.prefix,
+        "ownerNumber" to st.ownerNumber,
+        "autoReconnect" to st.autoReconnect.toString(),
+        "commandRateLimitPerMin" to st.commandRateLimitPerMin.toString(),
+        "stickerEnabled" to st.stickerEnabled.toString(),
+        "antiDeleteEnabled" to st.antiDeleteEnabled.toString(),
+        "viewOnceEnabled" to st.viewOnceEnabled.toString(),
+        "downloaderEnabled" to st.downloaderEnabled.toString(),
+        "groupEnabled" to st.groupEnabled.toString(),
+        "aiEnabled" to st.aiEnabled.toString(),
+        "stickerPackName" to st.stickerPackName,
+        "stickerAuthor" to st.stickerAuthor,
+        "stickerTargetKb" to st.stickerTargetKb.toString(),
+        "stickerMaxKb" to st.stickerMaxKb.toString(),
+        "stickerMaxDurationSec" to st.stickerMaxDurationSec.toString(),
+        "stickerOutputMode" to st.stickerOutputMode,
+        "stickerAutoRetry" to st.stickerAutoRetry.toString(),
+        "antiDeletePrivate" to st.antiDeletePrivate.toString(),
+        "antiDeleteGroup" to st.antiDeleteGroup.toString(),
+        "antiDeleteSaveMedia" to st.antiDeleteSaveMedia.toString(),
+        "antiDeleteTargetJid" to st.antiDeleteTargetJid,
+        "antiDeleteRetentionDays" to st.antiDeleteRetentionDays.toString(),
+        "antiDeleteMaxStorageMb" to st.antiDeleteMaxStorageMb.toString(),
+        "viewOnceNotify" to st.viewOnceNotify.toString(),
+        "viewOnceSaveMedia" to st.viewOnceSaveMedia.toString(),
+        "viewOnceMaxSizeMb" to st.viewOnceMaxSizeMb.toString(),
+        "viewOnceRetentionDays" to st.viewOnceRetentionDays.toString(),
+        "viewOnceTargetJid" to st.viewOnceTargetJid,
+        "downloaderMaxSizeMb" to st.downloaderMaxSizeMb.toString(),
+        "downloaderTimeoutSec" to st.downloaderTimeoutSec.toString(),
+        "downloaderEndpointUrl" to st.downloaderEndpointUrl,
+        "dlYoutube" to st.dlYoutube.toString(),
+        "dlTiktok" to st.dlTiktok.toString(),
+        "dlInstagram" to st.dlInstagram.toString(),
+        "dlFacebook" to st.dlFacebook.toString(),
+        "dlTwitter" to st.dlTwitter.toString(),
+        "dlReddit" to st.dlReddit.toString(),
+        "dlPinterest" to st.dlPinterest.toString(),
+        "dlDirectUrl" to st.dlDirectUrl.toString(),
+        "aiProvider" to st.aiProvider,
+        "aiModel" to st.aiModel,
+        "aiCustomBaseUrl" to st.aiCustomBaseUrl,
+        "aiCustomModel" to st.aiCustomModel,
+        "aiFallbackEnabled" to st.aiFallbackEnabled.toString(),
+        "aiMemoryMessages" to st.aiMemoryMessages.toString(),
+        "aiRateLimitPerMin" to st.aiRateLimitPerMin.toString(),
+        "aiTimeoutSec" to st.aiTimeoutSec.toString(),
+        "commandWorkers" to st.commandWorkers.toString(),
+        "mediaWorkers" to st.mediaWorkers.toString(),
+        "queueCapacity" to st.queueCapacity.toString(),
+        "maxRetries" to st.maxRetries.toString(),
+        "logLevel" to st.logLevel,
+        "darkTheme" to st.darkTheme.toString()
+    )
+}

@@ -1,0 +1,174 @@
+package com.example.engine.media
+
+import com.example.data.model.AdaptiveFpsPlan
+import com.example.data.model.VideoMetadata
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * Adaptive FPS Controller designed to produce smooth animated WebP stickers
+ * targeting 700-900 KB ideal size and strictly <= 1 MB (1,048,576 bytes) with safety margin.
+ */
+object AdaptiveFpsController {
+
+    const val HARD_MAX_BYTES = 1_048_576L
+    const val SAFETY_MARGIN_BYTES = 64 * 1024L
+    const val IDEAL_MIN_BYTES = 700 * 1024L
+    const val IDEAL_MAX_BYTES = 900 * 1024L
+
+    private val DIMENSION_LADDER = listOf(512, 448, 384, 320, 256)
+    private val MIN_SMOOTH_FPS = 6
+    private val MAX_ALLOWED_FPS = 18
+
+    /**
+     * Computes the initial encoding plan before the first encode attempt.
+     */
+    fun createInitialPlan(
+        meta: VideoMetadata,
+        targetKb: Int = 850,
+        maxKb: Int = 1000,
+        maxDurationSec: Int = 8,
+        highQualityMode: Boolean = false
+    ): AdaptiveFpsPlan {
+        val safeMaxBytes = min(maxKb.toLong() * 1024L, HARD_MAX_BYTES - SAFETY_MARGIN_BYTES)
+        val safeTargetBytes = min(targetKb.toLong() * 1024L, safeMaxBytes)
+
+        val trimDurationMs = meta.durationMs.coerceIn(500L, maxDurationSec.coerceIn(2, 15) * 1000L)
+        val durationSec = trimDurationMs / 1000.0
+        val sourceFps = if (meta.fps in 1f..120f) meta.fps else 24f
+
+        // Estimate motion/complexity factor from source bitrate per pixel
+        val pixels = max(1L, meta.width.toLong() * meta.height.toLong())
+        val bpp = if (meta.bitrateBps > 0) meta.bitrateBps.toDouble() / (pixels * sourceFps) else 0.08
+        val complexityFactor = bpp.coerceIn(0.05, 0.25) / 0.08
+
+        val startDim = if (highQualityMode) 512 else 512
+        val aspect = aspectSize(meta.width, meta.height, meta.rotationDegrees, startDim)
+        val startQuality = if (highQualityMode) 76 else 68
+
+        // Solve initial FPS that keeps estimated size near safeTargetBytes
+        val rawBudgetPerSec = safeTargetBytes / max(0.5, durationSec)
+        val estimatedBytesPerFrameAtStart = estimateFrameBytes(aspect.first, aspect.second, startQuality, complexityFactor)
+        val computedFps = (rawBudgetPerSec / max(1.0, estimatedBytesPerFrameAtStart)).roundToInt()
+
+        val initialFps = computedFps.coerceIn(
+            MIN_SMOOTH_FPS,
+            min(MAX_ALLOWED_FPS, sourceFps.roundToInt().coerceAtLeast(MIN_SMOOTH_FPS))
+        )
+
+        val estimatedTotal = (estimatedBytesPerFrameAtStart * initialFps * durationSec).toLong()
+        val rationale = buildString {
+            append("Durasi ${"%.1f".format(durationSec)}s, ")
+            append("sumber ${sourceFps.roundToInt()}fps, ")
+            append("kompleksitas ${"%.2f".format(complexityFactor)}x -> ")
+            append("${initialFps}fps @ ${aspect.first}x${aspect.second} Q$startQuality")
+        }
+
+        return AdaptiveFpsPlan(
+            targetFps = initialFps,
+            targetWidth = aspect.first,
+            targetHeight = aspect.second,
+            quality = startQuality,
+            trimDurationMs = trimDurationMs,
+            estimatedBytes = estimatedTotal,
+            maxBytes = safeMaxBytes,
+            rationale = rationale
+        )
+    }
+
+    /**
+     * Produces a lighter fallback plan when the previous animated WebP encode exceeded [maxBytes].
+     * First lowers FPS smoothly, then reduces dimension, then reduces WebP quality.
+     */
+    fun stepDownPlan(
+        previous: AdaptiveFpsPlan,
+        actualBytes: Long,
+        meta: VideoMetadata,
+        attempt: Int
+    ): AdaptiveFpsPlan? {
+        if (attempt > 6) return null
+        val ratio = actualBytes.toDouble() / max(1L, previous.maxBytes).toDouble()
+        val currentDim = max(previous.targetWidth, previous.targetHeight)
+
+        var nextFps = previous.targetFps
+        var nextDim = currentDim
+        var nextQuality = previous.quality
+
+        when {
+            nextFps > 8 && (ratio > 1.05 || attempt <= 2) -> {
+                val drop = if (ratio > 1.45) 4 else 2
+                nextFps = max(MIN_SMOOTH_FPS, nextFps - drop)
+            }
+            DIMENSION_LADDER.indexOfFirst { it < currentDim } != -1 && (attempt <= 4 || nextFps <= 8) -> {
+                nextDim = DIMENSION_LADDER.firstOrNull { it < currentDim } ?: 256
+            }
+            nextQuality > 36 -> {
+                nextQuality = max(36, nextQuality - 12)
+            }
+            nextFps > MIN_SMOOTH_FPS -> {
+                nextFps = MIN_SMOOTH_FPS
+            }
+            else -> return null
+        }
+
+        val aspect = aspectSize(meta.width, meta.height, meta.rotationDegrees, nextDim)
+        val estimatedNext = (actualBytes *
+            (nextFps.toDouble() / max(1, previous.targetFps)) *
+            ((aspect.first.toDouble() * aspect.second) / max(1.0, previous.targetWidth.toDouble() * previous.targetHeight)) *
+            (nextQuality.toDouble() / max(1, previous.quality))
+            ).toLong()
+
+        return previous.copy(
+            targetFps = nextFps,
+            targetWidth = aspect.first,
+            targetHeight = aspect.second,
+            quality = nextQuality,
+            estimatedBytes = max(1L, estimatedNext),
+            rationale = "Retry #$attempt: ${actualBytes / 1024}KB melebihi batas -> ${nextFps}fps @ ${aspect.first}x${aspect.second} Q$nextQuality"
+        )
+    }
+
+    /**
+     * Generates strictly monotonic presentation timestamps (in microseconds)
+     * across [trimDurationMs] at [targetFps] so frames never duplicate or freeze.
+     */
+    fun buildMonotonicTimestampsUs(trimDurationMs: Long, targetFps: Int): List<Long> {
+        val safeFps = targetFps.coerceIn(1, 30)
+        val safeDurationMs = trimDurationMs.coerceAtLeast(100L)
+        val frameIntervalUs = (1_000_000L / safeFps).coerceAtLeast(33_333L)
+        val totalUs = safeDurationMs * 1000L
+        val timestamps = mutableListOf<Long>()
+        var current = 0L
+        while (current < totalUs && timestamps.size < 180) {
+            timestamps.add(current)
+            current += frameIntervalUs
+        }
+        if (timestamps.isEmpty()) timestamps.add(0L)
+        return timestamps
+    }
+
+    /**
+     * Computes rotation-aware output dimensions keeping aspect ratio inside [maxSide]x[maxSide]
+     * and even pixel dimensions required by video encoders / WebP.
+     */
+    fun aspectSize(srcWidth: Int, srcHeight: Int, rotationDegrees: Int, maxSide: Int): Pair<Int, Int> {
+        val rotated = rotationDegrees == 90 || rotationDegrees == 270
+        val w = max(1, if (rotated) srcHeight else srcWidth)
+        val h = max(1, if (rotated) srcWidth else srcHeight)
+        val scale = min(maxSide.toDouble() / w, maxSide.toDouble() / h)
+        var outW = (w * scale).roundToInt().coerceIn(64, maxSide)
+        var outH = (h * scale).roundToInt().coerceIn(64, maxSide)
+        if (outW % 2 != 0) outW = max(2, outW - 1)
+        if (outH % 2 != 0) outH = max(2, outH - 1)
+        return outW to outH
+    }
+
+    private fun estimateFrameBytes(width: Int, height: Int, quality: Int, complexityFactor: Double): Double {
+        val areaScale = sqrt((width.toDouble() * height.toDouble()) / (512.0 * 512.0))
+        val qualityScale = (quality / 70.0).let { it * it }
+        val baseFrameBytes = 14_500.0
+        return baseFrameBytes * areaScale * qualityScale * complexityFactor.coerceIn(0.6, 2.2)
+    }
+}

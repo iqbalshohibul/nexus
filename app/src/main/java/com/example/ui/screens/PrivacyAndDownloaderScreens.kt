@@ -1,0 +1,285 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.example.ui.NexusViewModel
+import com.example.ui.components.*
+import java.text.SimpleDateFormat
+import java.util.*
+import kotlin.math.roundToInt
+
+@Composable
+fun AntiDeleteSettingsScreen(viewModel: NexusViewModel) {
+    val s by viewModel.settings.collectAsState()
+    val deleted by viewModel.deletedMessages.collectAsState()
+    val filters by viewModel.antiDeleteFilters.collectAsState()
+
+    var targetJid by remember(s.antiDeleteTargetJid) { mutableStateOf(s.antiDeleteTargetJid) }
+    var filterJid by remember { mutableStateOf("") }
+    var filterName by remember { mutableStateOf("") }
+    val fmt = remember { SimpleDateFormat("dd MMM HH:mm:ss", Locale.getDefault()) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            NexusCard {
+                SectionHeader(
+                    "Anti-Delete / Ghost Mode",
+                    "Metadata dicatat secepat mungkin sebelum download media agar event revoke tidak mengalahkan pencatatan."
+                )
+                Spacer(Modifier.height(8.dp))
+                SwitchSettingRow("Anti-Delete ON/OFF", "Aktifkan deteksi revoke & hapus pesan", s.antiDeleteEnabled, { viewModel.updateSetting("antiDeleteEnabled", it) }, Icons.Outlined.History, "antidelete_master_switch")
+                SwitchSettingRow("Simpan Pesan Pribadi", "Pantau chat 1-on-1", s.antiDeletePrivate, { viewModel.updateSetting("antiDeletePrivate", it) })
+                SwitchSettingRow("Simpan Pesan Grup", "Pantau pesan di grup", s.antiDeleteGroup, { viewModel.updateSetting("antiDeleteGroup", it) })
+                SwitchSettingRow("Simpan Media Tersedia", "Ambil media secara asynchronous bila tersedia", s.antiDeleteSaveMedia, { viewModel.updateSetting("antiDeleteSaveMedia", it) })
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = targetJid,
+                    onValueChange = {
+                        targetJid = it
+                        viewModel.updateSetting("antiDeleteTargetJid", it.trim())
+                    },
+                    label = { Text("Tujuan Notifikasi (JID / Kosong = Chat Asal)") },
+                    placeholder = { Text("6281234567890@s.whatsapp.net") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                SliderSettingRow("Masa Penyimpanan", "${s.antiDeleteRetentionDays} hari", s.antiDeleteRetentionDays.toFloat(), 1f..30f, onValueChange = { viewModel.updateSetting("antiDeleteRetentionDays", it.roundToInt()) })
+                SliderSettingRow("Batas Penyimpanan", "${s.antiDeleteMaxStorageMb} MB", s.antiDeleteMaxStorageMb.toFloat(), 50f..1000f, onValueChange = { viewModel.updateSetting("antiDeleteMaxStorageMb", it.roundToInt()) })
+            }
+        }
+
+        item {
+            NexusCard {
+                SectionHeader("Filter Kontak / Grup")
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(value = filterJid, onValueChange = { filterJid = it }, label = { Text("JID Kontak / Grup") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(value = filterName, onValueChange = { filterName = it }, label = { Text("Nama Label") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { viewModel.addAntiDeleteFilter(filterJid, filterName, "IGNORE"); filterJid = ""; filterName = "" }, modifier = Modifier.weight(1f)) {
+                        Text("Abaikan (Ignore)")
+                    }
+                    FilledTonalButton(onClick = { viewModel.addAntiDeleteFilter(filterJid, filterName, "ALLOW"); filterJid = ""; filterName = "" }, modifier = Modifier.weight(1f)) {
+                        Text("Izinkan (Allow)")
+                    }
+                }
+                if (filters.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    filters.forEach { f ->
+                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(f.displayName, style = MaterialTheme.typography.bodyMedium)
+                                Text("${f.filterMode} • ${f.jid}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(onClick = { viewModel.removeAntiDeleteFilter(f.jid) }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Hapus filter")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                SectionHeader("Pesan Terhapus Tercatat (${deleted.size})")
+                if (deleted.isNotEmpty()) {
+                    TextButton(onClick = { viewModel.clearDeletedMessages() }) { Text("Bersihkan") }
+                }
+            }
+        }
+
+        if (deleted.isEmpty()) {
+            item {
+                NexusCard {
+                    EmptyStateView(
+                        Icons.Outlined.DeleteSweep,
+                        "Belum ada pesan terhapus",
+                        "Saat terhubung ke backend WhatsApp, pesan yang dihapus pengirim akan tercatat jujur di sini."
+                    )
+                }
+            }
+        } else {
+            items(deleted, key = { it.messageId }) { msg ->
+                NexusCard {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("${msg.senderName} • ${msg.messageType}", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.error)
+                        Text(msg.deletedAt?.let { fmt.format(Date(it)) } ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (msg.textContent.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(msg.textContent, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (msg.caption.isNotBlank()) {
+                        Text("Caption: ${msg.caption}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (msg.messageType != "TEXT" && !msg.mediaAvailable) {
+                        Text("Media tidak tersedia / sudah tidak dapat diambil.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                    }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(12.dp)) }
+    }
+}
+
+@Composable
+fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
+    val s by viewModel.settings.collectAsState()
+    val records by viewModel.viewOnceRecords.collectAsState()
+    var targetJid by remember(s.viewOnceTargetJid) { mutableStateOf(s.viewOnceTargetJid) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    "Catatan Privasi: Modul ini hanya memproses metadata dan konten ViewOnce yang memang tersedia secara sah melalui akses akun tertaut dengan persetujuan. NEXUS tidak membobol enkripsi atau mengklaim akses universal.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+        }
+
+        item {
+            NexusCard {
+                SectionHeader("Pengaturan ViewOnce")
+                Spacer(Modifier.height(8.dp))
+                SwitchSettingRow("ViewOnce Manager ON/OFF", "Deteksi event ViewOnce yang masuk", s.viewOnceEnabled, { viewModel.updateSetting("viewOnceEnabled", it) }, Icons.Outlined.Visibility)
+                SwitchSettingRow("Notifikasi Event", "Kirim ringkasan metadata ke tujuan", s.viewOnceNotify, { viewModel.updateSetting("viewOnceNotify", it) })
+                SwitchSettingRow("Izinkan Penyimpanan Media", "Hanya jika konten tersedia secara sah & disetujui", s.viewOnceSaveMedia, { viewModel.updateSetting("viewOnceSaveMedia", it) })
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = targetJid,
+                    onValueChange = {
+                        targetJid = it
+                        viewModel.updateSetting("viewOnceTargetJid", it.trim())
+                    },
+                    label = { Text("Tujuan Notifikasi JID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                SliderSettingRow("Batas Ukuran Media", "${s.viewOnceMaxSizeMb} MB", s.viewOnceMaxSizeMb.toFloat(), 5f..50f, onValueChange = { viewModel.updateSetting("viewOnceMaxSizeMb", it.roundToInt()) })
+                SliderSettingRow("Masa Penyimpanan", "${s.viewOnceRetentionDays} hari", s.viewOnceRetentionDays.toFloat(), 1f..14f, onValueChange = { viewModel.updateSetting("viewOnceRetentionDays", it.roundToInt()) })
+            }
+        }
+
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                SectionHeader("Log Metadata ViewOnce (${records.size})")
+                if (records.isNotEmpty()) {
+                    TextButton(onClick = { viewModel.clearViewOnceRecords() }) { Text("Bersihkan") }
+                }
+            }
+        }
+
+        if (records.isEmpty()) {
+            item {
+                NexusCard {
+                    EmptyStateView(Icons.Outlined.VisibilityOff, "Belum ada event ViewOnce", "Metadata event akan muncul saat modul aktif dan backend menerima pesan.")
+                }
+            }
+        } else {
+            items(records, key = { it.messageId }) { rec ->
+                NexusCard {
+                    Text("${rec.senderName} • ${rec.mediaType} (${rec.status})", style = MaterialTheme.typography.titleSmall)
+                    Spacer(Modifier.height(4.dp))
+                    Text(rec.note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        item { Spacer(Modifier.height(12.dp)) }
+    }
+}
+
+@Composable
+fun DownloaderSettingsScreen(viewModel: NexusViewModel) {
+    val s by viewModel.settings.collectAsState()
+    val busy by viewModel.downloadBusy.collectAsState()
+    val progress by viewModel.downloadProgress.collectAsState()
+    val result by viewModel.downloadResult.collectAsState()
+    var testUrl by remember { mutableStateOf("") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            NexusCard {
+                SectionHeader("Uji Downloader Legal", "URL media langsung diunduh lokal dengan proteksi SSRF; platform sosial didelegasikan ke provider backend tanpa melewati DRM/auth.")
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = testUrl,
+                    onValueChange = { testUrl = it },
+                    label = { Text("URL Media") },
+                    placeholder = { Text("https://example.com/sample.png") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("downloader_url_input")
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { viewModel.testDownloadUrl(testUrl) },
+                    enabled = !busy && testUrl.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().testTag("downloader_fetch_button")
+                ) {
+                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (busy) "Mengunduh..." else "Deteksi & Unduh")
+                }
+                if (busy) {
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                }
+                if (!result.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(result.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                }
+            }
+        }
+
+        item {
+            NexusCard {
+                SectionHeader("Batas & Platform")
+                Spacer(Modifier.height(6.dp))
+                SliderSettingRow("Batas Ukuran Unduhan", "${s.downloaderMaxSizeMb} MB", s.downloaderMaxSizeMb.toFloat(), 5f..200f, onValueChange = { viewModel.updateSetting("downloaderMaxSizeMb", it.roundToInt()) })
+                SliderSettingRow("Timeout", "${s.downloaderTimeoutSec} detik", s.downloaderTimeoutSec.toFloat(), 10f..120f, onValueChange = { viewModel.updateSetting("downloaderTimeoutSec", it.roundToInt()) })
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                SwitchSettingRow("YouTube", ".yt / .play / .yta / .ytv", s.dlYoutube, { viewModel.updateSetting("dlYoutube", it) })
+                SwitchSettingRow("TikTok", ".tiktok", s.dlTiktok, { viewModel.updateSetting("dlTiktok", it) })
+                SwitchSettingRow("Instagram", ".instagram", s.dlInstagram, { viewModel.updateSetting("dlInstagram", it) })
+                SwitchSettingRow("Facebook", ".facebook", s.dlFacebook, { viewModel.updateSetting("dlFacebook", it) })
+                SwitchSettingRow("X / Twitter", ".twitter", s.dlTwitter, { viewModel.updateSetting("dlTwitter", it) })
+                SwitchSettingRow("Reddit", ".reddit", s.dlReddit, { viewModel.updateSetting("dlReddit", it) })
+                SwitchSettingRow("Pinterest", ".pinterest", s.dlPinterest, { viewModel.updateSetting("dlPinterest", it) })
+                SwitchSettingRow("Direct Media URL", ".dl <url langsung>", s.dlDirectUrl, { viewModel.updateSetting("dlDirectUrl", it) })
+            }
+        }
+        item { Spacer(Modifier.height(12.dp)) }
+    }
+}

@@ -1,0 +1,467 @@
+package com.example.engine.core
+
+import com.example.data.model.ConnectionStatus
+import com.example.data.repository.NexusRepository
+import com.example.security.SecureKeyStore
+import com.example.security.SecurityUtils
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+data class IncomingWaEvent(
+    val type: String, // message, revoke, view_once, group_update, connection, pair_success
+    val messageId: String = "",
+    val chatJid: String = "",
+    val senderJid: String = "",
+    val senderName: String = "",
+    val messageType: String = "TEXT",
+    val text: String = "",
+    val caption: String = "",
+    val quotedText: String = "",
+    val isGroup: Boolean = false,
+    val isViewOnce: Boolean = false,
+    val isFromBotAdmin: Boolean = false,
+    val isSenderAdmin: Boolean = false,
+    val mediaSizeBytes: Long = 0L,
+    val mediaAvailable: Boolean = false,
+    val rawStatus: String = "",
+    val pairingCode: String = "",
+    val jid: String = "",
+    val reason: String = "",
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+data class BackendResult(
+    val ok: Boolean,
+    val message: String,
+    val data: JSONObject? = null
+)
+
+/**
+ * Real HTTP + WebSocket bridge to the companion Go `whatsmeow` WhatsApp Multi-Device backend.
+ *
+ * Security & Honesty Rules:
+ * - Never generates fake pairing codes.
+ * - Never marks status CONNECTED until the real backend reports a live WhatsApp session.
+ * - Uses Bearer token stored encrypted in Android Keystore.
+ * - Reconnects automatically with bounded exponential backoff.
+ */
+class WhatsAppBackendClient(
+    private val repo: NexusRepository
+) {
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _status = MutableStateFlow(ConnectionStatus.DISCONNECTED)
+    val status: StateFlow<ConnectionStatus> = _status.asStateFlow()
+
+    private val _pairingCode = MutableStateFlow("")
+    val pairingCode: StateFlow<String> = _pairingCode.asStateFlow()
+
+    private val _connectedJid = MutableStateFlow("")
+    val connectedJid: StateFlow<String> = _connectedJid.asStateFlow()
+
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    private val _events = MutableSharedFlow<IncomingWaEvent>(extraBufferCapacity = 256)
+    val events: SharedFlow<IncomingWaEvent> = _events.asSharedFlow()
+
+    private var webSocket: WebSocket? = null
+    private var reconnectJob: Job? = null
+    private var reconnectAttempt = 0
+    @Volatile
+    private var manualDisconnect = false
+
+    suspend fun restorePersistedState() {
+        val session = repo.getSession()
+        _connectedJid.value = session.jid
+        _pairingCode.value = session.pairingCode
+        // Never assume CONNECTED after process restart until socket verifies live session.
+        if (session.status == ConnectionStatus.CONNECTED.name && session.backendUrl.isNotBlank()) {
+            _status.value = ConnectionStatus.DISCONNECTED
+            repo.updateSession(status = ConnectionStatus.DISCONNECTED)
+        } else {
+            _status.value = ConnectionStatus.fromRaw(session.status)
+        }
+    }
+
+    /**
+     * Checks backend health and requests a REAL phone-number pairing code via `POST /api/v1/pair`.
+     */
+    suspend fun requestPhonePairing(rawPhone: String, rawBackendUrl: String): BackendResult = withContext(Dispatchers.IO) {
+        manualDisconnect = false
+        val phoneCheck = SecurityUtils.validateAndNormalizePhone(rawPhone)
+        if (!phoneCheck.isValid) {
+            val msg = phoneCheck.errorMessage ?: "Nomor telepon tidak valid."
+            _lastError.value = msg
+            return@withContext BackendResult(false, msg)
+        }
+
+        val (urlOk, urlErr) = SecurityUtils.isValidBackendUrl(rawBackendUrl)
+        if (!urlOk) {
+            val msg = urlErr ?: "URL backend tidak valid."
+            _lastError.value = msg
+            return@withContext BackendResult(false, msg)
+        }
+
+        val baseUrl = rawBackendUrl.trim().trimEnd('/')
+        _status.value = ConnectionStatus.CONNECTING
+        _lastError.value = null
+        _pairingCode.value = ""
+        repo.updateSession(
+            phoneNumber = phoneCheck.formattedDisplay,
+            backendUrl = baseUrl,
+            status = ConnectionStatus.CONNECTING,
+            pairingCode = "",
+            lastError = ""
+        )
+
+        val payload = JSONObject().apply {
+            put("phone", phoneCheck.normalizedDigits)
+        }
+
+        val request = authorizedRequestBuilder("$baseUrl/api/v1/pair")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+
+        try {
+            httpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val detail = parseErrorMessage(body, "HTTP ${resp.code}")
+                    _status.value = ConnectionStatus.ERROR
+                    _lastError.value = detail
+                    repo.updateSession(status = ConnectionStatus.ERROR, lastError = detail)
+                    repo.log("ERROR", "Connection", "Gagal meminta pairing code: $detail")
+                    return@withContext BackendResult(false, detail)
+                }
+
+                val json = JSONObject(body)
+                val code = json.optString("pairingCode").trim()
+                val alreadyConnected = json.optBoolean("connected", false)
+                val jid = json.optString("jid").trim()
+
+                if (alreadyConnected && jid.isNotBlank()) {
+                    _status.value = ConnectionStatus.CONNECTED
+                    _connectedJid.value = jid
+                    repo.updateSession(
+                        jid = jid,
+                        status = ConnectionStatus.CONNECTED,
+                        lastConnectedAt = System.currentTimeMillis(),
+                        lastError = ""
+                    )
+                    openEventSocket(baseUrl)
+                    repo.log("INFO", "Connection", "Sesi WhatsApp aktif dipulihkan.")
+                    return@withContext BackendResult(true, "Sudah terhubung ke WhatsApp.", json)
+                }
+
+                if (code.isBlank()) {
+                    val err = "Backend tidak mengembalikan kode pairing dari WhatsApp."
+                    _status.value = ConnectionStatus.ERROR
+                    _lastError.value = err
+                    repo.updateSession(status = ConnectionStatus.ERROR, lastError = err)
+                    return@withContext BackendResult(false, err)
+                }
+
+                _pairingCode.value = code
+                _status.value = ConnectionStatus.PAIRING
+                repo.updateSession(
+                    pairingCode = code,
+                    pairingExpiresAt = System.currentTimeMillis() + 180_000L,
+                    status = ConnectionStatus.PAIRING
+                )
+                repo.log("INFO", "Connection", "Pairing code asli diterima untuk ${phoneCheck.formattedDisplay}")
+                openEventSocket(baseUrl)
+                BackendResult(true, "Kode pairing diterima. Masukkan di WhatsApp > Perangkat Tertaut.", json)
+            }
+        } catch (e: Exception) {
+            val friendly = "Backend Go whatsmeow belum dapat dijangkau di $baseUrl (${e.javaClass.simpleName}). Jalankan backend dari folder backend/ lalu coba lagi."
+            _status.value = ConnectionStatus.ERROR
+            _lastError.value = friendly
+            repo.updateSession(status = ConnectionStatus.ERROR, lastError = friendly)
+            repo.log("ERROR", "Connection", friendly)
+            BackendResult(false, friendly)
+        }
+    }
+
+    suspend fun reconnect(): BackendResult = withContext(Dispatchers.IO) {
+        manualDisconnect = false
+        val session = repo.getSession()
+        val baseUrl = session.backendUrl.trim().trimEnd('/')
+        val (urlOk, urlErr) = SecurityUtils.isValidBackendUrl(baseUrl)
+        if (!urlOk) {
+            val msg = urlErr ?: "URL backend belum dikonfigurasi."
+            _lastError.value = msg
+            return@withContext BackendResult(false, msg)
+        }
+        _status.value = ConnectionStatus.RECONNECTING
+        repo.updateSession(status = ConnectionStatus.RECONNECTING)
+        val req = authorizedRequestBuilder("$baseUrl/api/v1/reconnect")
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val detail = parseErrorMessage(body, "HTTP ${resp.code}")
+                    _status.value = ConnectionStatus.ERROR
+                    _lastError.value = detail
+                    repo.updateSession(status = ConnectionStatus.ERROR, lastError = detail)
+                    return@withContext BackendResult(false, detail)
+                }
+                openEventSocket(baseUrl)
+                val json = JSONObject(body)
+                val connected = json.optBoolean("connected", false)
+                if (connected) {
+                    val jid = json.optString("jid")
+                    _connectedJid.value = jid
+                    _status.value = ConnectionStatus.CONNECTED
+                    repo.updateSession(
+                        jid = jid,
+                        status = ConnectionStatus.CONNECTED,
+                        lastConnectedAt = System.currentTimeMillis(),
+                        lastError = ""
+                    )
+                }
+                BackendResult(true, if (connected) "Berhasil reconnect ke WhatsApp." else "Reconnect diproses, menunggu status socket.", json)
+            }
+        } catch (e: Exception) {
+            val msg = "Gagal reconnect ke $baseUrl: ${e.message}"
+            _status.value = ConnectionStatus.ERROR
+            _lastError.value = msg
+            repo.updateSession(status = ConnectionStatus.ERROR, lastError = msg)
+            BackendResult(false, msg)
+        }
+    }
+
+    suspend fun disconnect(): BackendResult = withContext(Dispatchers.IO) {
+        manualDisconnect = true
+        reconnectJob?.cancel()
+        webSocket?.close(1000, "Manual disconnect")
+        webSocket = null
+        val baseUrl = repo.getSession().backendUrl.trim().trimEnd('/')
+        if (SecurityUtils.isValidBackendUrl(baseUrl).first) {
+            try {
+                val req = authorizedRequestBuilder("$baseUrl/api/v1/disconnect")
+                    .post("{}".toRequestBody(jsonMedia))
+                    .build()
+                httpClient.newCall(req).execute().close()
+            } catch (_: Exception) {
+                // Local disconnect still succeeds even if backend already stopped.
+            }
+        }
+        _status.value = ConnectionStatus.DISCONNECTED
+        _pairingCode.value = ""
+        _lastError.value = null
+        repo.updateSession(status = ConnectionStatus.DISCONNECTED, pairingCode = "")
+        repo.log("INFO", "Connection", "Koneksi WhatsApp diputus secara manual.")
+        BackendResult(true, "Koneksi diputus.")
+    }
+
+    suspend fun sendTextMessage(chatJid: String, text: String, quotedId: String? = null): BackendResult =
+        postBackendJson("/api/v1/send/text", JSONObject().apply {
+            put("chatJid", chatJid)
+            put("text", text)
+            if (!quotedId.isNullOrBlank()) put("quotedId", quotedId)
+        })
+
+    suspend fun performGroupAction(action: String, groupJid: String, targets: List<String>, value: String = ""): BackendResult =
+        postBackendJson("/api/v1/group/action", JSONObject().apply {
+            put("action", action)
+            put("groupJid", groupJid)
+            put("targets", org.json.JSONArray(targets))
+            put("value", value)
+        })
+
+    suspend fun requestMediaDownload(platform: String, url: String, audioOnly: Boolean): BackendResult =
+        postBackendJson("/api/v1/downloader/fetch", JSONObject().apply {
+            put("platform", platform)
+            put("url", url)
+            put("audioOnly", audioOnly)
+        })
+
+    suspend fun syncConfigToBackend(): BackendResult {
+        val s = repo.getSettings()
+        return postBackendJson("/api/v1/config", JSONObject().apply {
+            put("botEnabled", s.botEnabled)
+            put("prefix", s.prefix)
+            put("antiDeleteEnabled", s.antiDeleteEnabled)
+            put("viewOnceEnabled", s.viewOnceEnabled)
+            put("stickerEnabled", s.stickerEnabled)
+            put("downloaderEnabled", s.downloaderEnabled)
+            put("groupEnabled", s.groupEnabled)
+            put("aiEnabled", s.aiEnabled)
+            put("stickerMaxDurationSec", s.stickerMaxDurationSec)
+            put("stickerTargetKb", s.stickerTargetKb)
+        })
+    }
+
+    private suspend fun postBackendJson(path: String, bodyObj: JSONObject): BackendResult = withContext(Dispatchers.IO) {
+        val baseUrl = repo.getSession().backendUrl.trim().trimEnd('/')
+        val (urlOk, urlErr) = SecurityUtils.isValidBackendUrl(baseUrl)
+        if (!urlOk) return@withContext BackendResult(false, urlErr ?: "Backend URL belum diatur.")
+
+        val req = authorizedRequestBuilder("$baseUrl$path")
+            .post(bodyObj.toString().toRequestBody(jsonMedia))
+            .build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext BackendResult(false, parseErrorMessage(raw, "HTTP ${resp.code}"))
+                }
+                BackendResult(true, "Berhasil", if (raw.startsWith("{")) JSONObject(raw) else null)
+            }
+        } catch (e: Exception) {
+            BackendResult(false, "Backend tidak dapat dijangkau: ${e.message}")
+        }
+    }
+
+    private fun openEventSocket(baseUrl: String) {
+        webSocket?.close(1000, "Replacing socket")
+        val wsUrl = baseUrl
+            .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://") + "/api/v1/events"
+
+        val req = authorizedRequestBuilder(wsUrl).build()
+        webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                reconnectAttempt = 0
+                scope.launch { repo.log("INFO", "Connection", "WebSocket event stream aktif.") }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                parseAndEmitEvent(text)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                scope.launch {
+                    val msg = t.message ?: "Koneksi WebSocket terputus"
+                    _lastError.value = msg
+                    if (!manualDisconnect && _status.value == ConnectionStatus.CONNECTED) {
+                        _status.value = ConnectionStatus.RECONNECTING
+                        repo.updateSession(status = ConnectionStatus.RECONNECTING, lastError = msg)
+                        scheduleAutoReconnect()
+                    }
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!manualDisconnect && code != 1000) {
+                    scope.launch { scheduleAutoReconnect() }
+                }
+            }
+        })
+    }
+
+    private fun parseAndEmitEvent(rawJson: String) {
+        scope.launch {
+            try {
+                val json = JSONObject(rawJson)
+                val event = IncomingWaEvent(
+                    type = json.optString("type"),
+                    messageId = json.optString("messageId"),
+                    chatJid = json.optString("chatJid"),
+                    senderJid = json.optString("senderJid"),
+                    senderName = json.optString("senderName"),
+                    messageType = json.optString("messageType", "TEXT"),
+                    text = json.optString("text"),
+                    caption = json.optString("caption"),
+                    quotedText = json.optString("quotedText"),
+                    isGroup = json.optBoolean("isGroup", false),
+                    isViewOnce = json.optBoolean("isViewOnce", false),
+                    isFromBotAdmin = json.optBoolean("isFromBotAdmin", false),
+                    isSenderAdmin = json.optBoolean("isSenderAdmin", false),
+                    mediaSizeBytes = json.optLong("mediaSizeBytes", 0L),
+                    mediaAvailable = json.optBoolean("mediaAvailable", false),
+                    rawStatus = json.optString("status"),
+                    pairingCode = json.optString("pairingCode"),
+                    jid = json.optString("jid"),
+                    reason = json.optString("reason"),
+                    timestamp = json.optLong("timestamp", System.currentTimeMillis())
+                )
+
+                when (event.type) {
+                    "pair_success", "connected" -> {
+                        _status.value = ConnectionStatus.CONNECTED
+                        _connectedJid.value = event.jid
+                        _pairingCode.value = ""
+                        _lastError.value = null
+                        repo.updateSession(
+                            jid = event.jid,
+                            status = ConnectionStatus.CONNECTED,
+                            pairingCode = "",
+                            lastConnectedAt = System.currentTimeMillis(),
+                            lastError = ""
+                        )
+                        repo.log("INFO", "Connection", "WhatsApp Connected (${SecurityUtils.sanitizeLog(event.jid)})")
+                    }
+                    "disconnected" -> {
+                        _status.value = ConnectionStatus.DISCONNECTED
+                        repo.updateSession(status = ConnectionStatus.DISCONNECTED, lastError = event.reason)
+                        if (!manualDisconnect && repo.getSettings().autoReconnect) {
+                            scheduleAutoReconnect()
+                        }
+                    }
+                }
+                _events.emit(event)
+            } catch (e: Exception) {
+                repo.log("WARN", "Connection", "Event JSON tidak valid: ${e.message}")
+            }
+        }
+    }
+
+    private fun scheduleAutoReconnect() {
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            if (!repo.getSettings().autoReconnect || manualDisconnect) return@launch
+            reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(6)
+            val delayMs = (1_500L * (1L shl (reconnectAttempt - 1))).coerceAtMost(30_000L)
+            repo.log("INFO", "Connection", "Auto-reconnect #$reconnectAttempt dalam ${delayMs / 1000}s")
+            delay(delayMs)
+            reconnect()
+        }
+    }
+
+    private fun authorizedRequestBuilder(url: String): Request.Builder {
+        val builder = Request.Builder().url(url)
+        val token = repo.secureStore.getSecret(SecureKeyStore.KEY_BACKEND_TOKEN)
+        if (token.isNotBlank()) {
+            builder.addHeader("Authorization", "Bearer $token")
+        }
+        return builder
+    }
+
+    private fun parseErrorMessage(body: String, fallback: String): String {
+        return try {
+            val obj = JSONObject(body)
+            obj.optString("error").ifBlank { obj.optString("message", fallback) }
+        } catch (_: Exception) {
+            body.take(180).ifBlank { fallback }
+        }
+    }
+
+    fun shutdown() {
+        manualDisconnect = true
+        reconnectJob?.cancel()
+        webSocket?.close(1000, "App shutdown")
+        scope.cancel()
+    }
+}

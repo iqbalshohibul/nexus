@@ -1,0 +1,169 @@
+package api
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"nexus-wa-backend/internal/wa"
+)
+
+type Server struct {
+	wa        *wa.Manager
+	authToken string
+	upgrader  websocket.Upgrader
+}
+
+func NewServer(manager *wa.Manager, authToken string) *Server {
+	return &Server{
+		wa:        manager,
+		authToken: authToken,
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(r *http.Request) bool { return true },
+		},
+	}
+}
+
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("POST /api/v1/pair", s.withAuth(s.handlePair))
+	mux.HandleFunc("POST /api/v1/reconnect", s.withAuth(s.handleReconnect))
+	mux.HandleFunc("POST /api/v1/disconnect", s.withAuth(s.handleDisconnect))
+	mux.HandleFunc("POST /api/v1/send/text", s.withAuth(s.handleSendText))
+	mux.HandleFunc("POST /api/v1/group/action", s.withAuth(s.handleGroupAction))
+	mux.HandleFunc("POST /api/v1/config", s.withAuth(s.handleConfig))
+	mux.HandleFunc("POST /api/v1/downloader/fetch", s.withAuth(s.handleDownloader))
+	mux.HandleFunc("GET /api/v1/events", s.withAuth(s.handleEventsWS))
+	return mux
+}
+
+func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.authToken != "" {
+			header := r.Header.Get("Authorization")
+			expected := "Bearer " + s.authToken
+			if subtle.ConstantTimeCompare([]byte(header), []byte(expected)) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"connected": s.wa.IsConnected(),
+		"jid":       s.wa.JIDString(),
+		"ts":        time.Now().UnixMilli(),
+	})
+}
+
+func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Phone string `json:"phone"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+		return
+	}
+	code, already, err := s.wa.RequestPhonePairing(r.Context(), body.Phone)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pairingCode": code,
+		"connected":   already,
+		"jid":         s.wa.JIDString(),
+	})
+}
+
+func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
+	if err := s.wa.ConnectOnly(); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connected": s.wa.IsConnected(),
+		"jid":       s.wa.JIDString(),
+	})
+}
+
+func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
+	s.wa.Disconnect()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSendText(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ChatJID  string `json:"chatJid"`
+		Text     string `json:"text"`
+		QuotedID string `json:"quotedId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.ChatJID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "chatJid and text required"})
+		return
+	}
+	if err := s.wa.SendText(r.Context(), body.ChatJID, body.Text, body.QuotedID); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleGroupAction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action   string   `json:"action"`
+		GroupJID string   `json:"groupJid"`
+		Targets  []string `json:"targets"`
+		Value    string   `json:"value"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+		return
+	}
+	if err := s.wa.GroupAction(r.Context(), body.Action, body.GroupJID, body.Targets, body.Value); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDownloader(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusNotImplemented, map[string]string{
+		"error": "Configure an authorized media provider binary (e.g. yt-dlp for public non-DRM media) on the backend host.",
+	})
+}
+
+func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	ch := s.wa.Subscribe()
+	defer s.wa.Unsubscribe(ch)
+
+	for evt := range ch {
+		if err := conn.WriteJSON(evt); err != nil {
+			return
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
