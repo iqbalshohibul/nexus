@@ -1,16 +1,17 @@
 package com.example.engine.features
 
 import com.example.data.local.MessageRecordEntity
+import com.example.data.model.WibTime
 import com.example.data.repository.NexusRepository
 import com.example.engine.core.IncomingWaEvent
 import com.example.engine.core.WhatsAppBackendClient
 import kotlinx.coroutines.flow.first
 
 /**
- * Ghost Mode / Anti-Delete Engine.
+ * Ghost Mode / Anti-Delete & Anti-Edit Engine.
  * Saves incoming message metadata IMMEDIATELY before any asynchronous media retrieval
- * so rapid revoke events never beat the database insert.
- * Defaults target chat to the linked device's own WhatsApp number (self-chat) when unset.
+ * so rapid revoke or edit events never beat the database insert.
+ * All timestamps are formatted in WIB (Asia/Jakarta, UTC+7).
  */
 class AntiDeleteEngine(
     private val repo: NexusRepository,
@@ -21,7 +22,7 @@ class AntiDeleteEngine(
      */
     suspend fun captureMessageMetadata(event: IncomingWaEvent): Boolean {
         val settings = repo.getSettings()
-        if (!settings.botEnabled || !settings.antiDeleteEnabled) return false
+        if (!settings.botEnabled || (!settings.antiDeleteEnabled && !settings.antiEditEnabled)) return false
         val isStatus = event.isStatus || event.chatJid == "status@broadcast"
         if (!isStatus && event.isGroup && !settings.antiDeleteGroup) return false
         if (!isStatus && !event.isGroup && !settings.antiDeletePrivate) return false
@@ -38,6 +39,7 @@ class AntiDeleteEngine(
                 chatJid = event.chatJid,
                 senderJid = event.senderJid,
                 senderName = labeledSender,
+                sourceLabel = sourceLabel,
                 messageType = event.messageType.uppercase(),
                 textContent = event.text,
                 caption = event.caption,
@@ -62,10 +64,10 @@ class AntiDeleteEngine(
         if (!settings.antiDeleteEnabled) return "Anti-Delete nonaktif."
 
         val messageId = event.messageId
-        val deletedAt = System.currentTimeMillis()
+        val deletedAt = if (event.timestamp > 0L) event.timestamp else System.currentTimeMillis()
         val marked = repo.markMessageDeleted(messageId, deletedAt)
         var original = repo.getMessageById(messageId)
-        val sourceLabel = resolveSourceLabel(event)
+        val sourceLabel = original?.sourceLabel?.ifBlank { null } ?: resolveSourceLabel(event)
 
         // Fallback to enriched persistent SQLite cache payload emitted by Go backend
         if (original == null && (event.text.isNotBlank() || event.caption.isNotBlank() || event.mediaAvailable)) {
@@ -77,6 +79,7 @@ class AntiDeleteEngine(
                 chatJid = event.chatJid,
                 senderJid = event.senderJid,
                 senderName = labeledSender,
+                sourceLabel = sourceLabel,
                 messageType = event.messageType.ifBlank { "TEXT" }.uppercase(),
                 textContent = event.text,
                 caption = event.caption,
@@ -99,17 +102,16 @@ class AntiDeleteEngine(
             repo.markMessageDeleted(messageId, deletedAt)
         }
 
-        val timeFmt = java.text.SimpleDateFormat("dd MMM HH:mm", java.util.Locale.getDefault())
-        val clockFmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
-        val sentStr = timeFmt.format(java.util.Date(original.timestamp))
-        val delStr = clockFmt.format(java.util.Date(deletedAt))
+        val sentStr = WibTime.formatDateTime(original.timestamp)
+        val delStr = WibTime.formatTime(deletedAt)
 
         val summary = buildString {
             append("[ANTI-DELETE]\n")
             append("Sumber: $sourceLabel\n")
             append("Dari: ${original.senderName}\n")
             append("Tipe: ${original.messageType}\n")
-            append("Dikirim: $sentStr | Dihapus: $delStr\n")
+            append("Dikirim: $sentStr\n")
+            append("Dihapus: $delStr\n")
             if (original.textContent.isNotBlank()) {
                 append("Pesan: ${original.textContent}\n")
             }
@@ -124,11 +126,82 @@ class AntiDeleteEngine(
             }
         }.trim()
 
-        repo.log("INFO", "AntiDelete", "Pesan ${original.messageType} terhapus dicatat (${original.senderName}, sumber=$sourceLabel, forwarded=${event.alreadyForwarded}).")
+        repo.log("INFO", "AntiDelete", "Pesan ${original.messageType} terhapus dicatat (${original.senderName}, sumber=$sourceLabel, waktu=$delStr, forwarded=${event.alreadyForwarded}).")
 
         // Avoid double-sending when the Go backend already forwarded text + cached media
         if (!event.alreadyForwarded) {
             val target = settings.antiDeleteTargetJid.ifBlank { backend.resolveSelfJid().ifBlank { "self" } }
+            backend.sendTextMessage(target, summary)
+        }
+        return summary
+    }
+
+    /**
+     * Handles an edited message event (Al-Jin style Anti-Edit): preserves original content,
+     * records new text, and notifies owner/target with WIB timestamps.
+     */
+    suspend fun handleEditEvent(event: IncomingWaEvent): String {
+        val settings = repo.getSettings()
+        if (!settings.antiEditEnabled) return "Anti-Edit nonaktif."
+
+        val messageId = event.messageId
+        if (messageId.isBlank()) return "Message ID edit kosong."
+        val editedAt = if (event.timestamp > 0L) event.timestamp else System.currentTimeMillis()
+        val newText = event.quotedText.trim()
+        var existing = repo.getMessageById(messageId)
+        val sourceLabel = existing?.sourceLabel?.ifBlank { null } ?: resolveSourceLabel(event)
+
+        if (existing == null) {
+            val rawSender = event.senderName.ifBlank { "Pengirim" }
+            val labeledSender = if (rawSender.contains(sourceLabel)) rawSender else "$rawSender [$sourceLabel]"
+            val origTs = if (event.originalTimestamp > 0L) event.originalTimestamp else editedAt
+            val fallback = MessageRecordEntity(
+                messageId = messageId,
+                chatJid = event.chatJid,
+                senderJid = event.senderJid,
+                senderName = labeledSender,
+                sourceLabel = sourceLabel,
+                messageType = event.messageType.ifBlank { "TEXT" }.uppercase(),
+                textContent = event.text,
+                caption = event.caption,
+                isGroup = event.isGroup,
+                mediaSizeBytes = event.mediaSizeBytes,
+                mediaAvailable = event.mediaAvailable,
+                isEdited = true,
+                editedText = newText,
+                editedAt = editedAt,
+                timestamp = origTs
+            )
+            repo.saveMessageRecord(fallback)
+            existing = fallback
+        } else {
+            repo.markMessageEdited(messageId, newText, editedAt)
+        }
+
+        val sentStr = WibTime.formatDateTime(existing.timestamp)
+        val editStr = WibTime.formatTime(editedAt)
+        val oldDisplay = existing.textContent.ifBlank { existing.caption }
+            .ifBlank { event.text.ifBlank { event.caption } }
+            .ifBlank { "(pesan asli tidak ada di cache)" }
+        val newDisplay = newText.ifBlank { "(kosong)" }
+
+        val summary = buildString {
+            append("[ANTI-EDIT]\n")
+            append("Sumber: $sourceLabel\n")
+            append("Dari: ${existing.senderName}\n")
+            append("Tipe: ${existing.messageType}\n")
+            append("Dikirim: $sentStr\n")
+            append("Diedit: $editStr\n")
+            append("Pesan Asli: $oldDisplay\n")
+            append("Pesan Baru: $newDisplay")
+        }
+
+        repo.log("INFO", "AntiEdit", "Pesan ${existing.messageType} diedit dicatat (${existing.senderName}, sumber=$sourceLabel, waktu=$editStr, forwarded=${event.alreadyForwarded}).")
+
+        if (!event.alreadyForwarded) {
+            val target = settings.antiEditTargetJid.ifBlank {
+                settings.antiDeleteTargetJid.ifBlank { backend.resolveSelfJid().ifBlank { "self" } }
+            }
             backend.sendTextMessage(target, summary)
         }
         return summary

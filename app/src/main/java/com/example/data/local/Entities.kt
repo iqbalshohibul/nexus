@@ -30,6 +30,7 @@ data class WhatsAppSessionEntity(
     indices = [
         Index(value = ["chatJid"]),
         Index(value = ["isDeleted"]),
+        Index(value = ["isEdited"]),
         Index(value = ["timestamp"])
     ]
 )
@@ -38,6 +39,7 @@ data class MessageRecordEntity(
     val chatJid: String,
     val senderJid: String,
     val senderName: String,
+    val sourceLabel: String = "",
     val messageType: String, // TEXT, IMAGE, VIDEO, AUDIO, DOCUMENT, STICKER
     val textContent: String = "",
     val caption: String = "",
@@ -49,6 +51,9 @@ data class MessageRecordEntity(
     val mediaAvailable: Boolean = false,
     val isDeleted: Boolean = false,
     val deletedAt: Long? = null,
+    val isEdited: Boolean = false,
+    val editedText: String = "",
+    val editedAt: Long? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -67,6 +72,8 @@ data class ViewOnceRecordEntity(
     val status: String, // AVAILABLE, UNAVAILABLE, SAVED, EXPIRED
     val sizeBytes: Long = 0L,
     val localPath: String? = null,
+    val mediaId: String = "",
+    val mimeType: String = "",
     val note: String = "",
     val timestamp: Long = System.currentTimeMillis(),
     val expiresAt: Long = 0L

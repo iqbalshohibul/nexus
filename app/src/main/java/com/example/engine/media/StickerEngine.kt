@@ -46,15 +46,7 @@ class StickerEngine(
             }
 
             val audioBytes = extractedAudio?.sizeBytes ?: 0L
-            val maxCombinedBytes = if (settings.stickerMaxKb <= 1024) {
-                AdaptiveFpsController.HARD_MAX_BYTES
-            } else {
-                settings.stickerMaxKb.toLong() * 1024L
-            }
-            val webpBudget = minOf(
-                targetMaxKb.coerceIn(40, 500) * 1024L,
-                (maxCombinedBytes - audioBytes - 4_096L).coerceAtLeast(32_768L)
-            )
+            val webpBudget = targetMaxKb.coerceIn(40, 500) * 1024L
 
             val decoded = media.decodeBitmapSafe(imageFile, maxDim = 1024)
             var currentDim = 512
@@ -193,10 +185,9 @@ class StickerEngine(
 
     /**
      * Converts a video file (up to 120 seconds) into a WhatsApp-compliant animated Sound Sticker:
-     * 1. Transcodes audio FIRST into RFC 7845 `audio/ogg; codecs=opus` with adaptive bitrate.
-     * 2. Reserves exact audio bytes + EXIF margin inside the strict `<= 1 MB` (`1,048,576 bytes`) cap.
-     * 3. Encodes frames with exact non-drifting millisecond durations (`sum == trimDurationMs`)
-     *    and steps down resolution/FPS/quality until `webp + ogg <= 1 MB` is strictly satisfied.
+     * 1. Transcodes audio into RFC 7845 `audio/ogg; codecs=opus` (MediaCodec + Concentus fallback, never M4A).
+     * 2. Encodes animated WebP frames with zero-drift exact timestamps and tunes FPS so the WebP
+     *    approaches ~1 MB cleanly without aborting if slightly above.
      */
     suspend fun createAnimatedStickerFromVideo(
         videoFile: File,
@@ -219,11 +210,6 @@ class StickerEngine(
         val wantsAudio = hasAnyAudioInput && normalizedMode != "MUTE"
         val maxDurationMs = settings.stickerMaxDurationSec.coerceIn(2, 120) * 1000L
         val trimDurationMs = meta.durationMs.coerceIn(500L, maxDurationMs)
-        val strictCombinedCap = if (settings.stickerMaxKb <= 1024) {
-            AdaptiveFpsController.HARD_MAX_BYTES
-        } else {
-            settings.stickerMaxKb.toLong() * 1024L
-        }
 
         var mp4File: File? = null
         var extractedAudio: MediaProcessingEngine.ExtractedAudio? = null
@@ -233,10 +219,10 @@ class StickerEngine(
         if (wantsAudio) {
             val audioSource = customAudioFile?.takeIf { it.exists() } ?: videoFile
             val audioBudget = when {
-                trimDurationMs <= 15_000L -> 180_000L
-                trimDurationMs <= 45_000L -> 220_000L
-                else -> 250_000L
-            }.coerceAtMost((strictCombinedCap * 0.35).toLong())
+                trimDurationMs <= 15_000L -> 240_000L
+                trimDurationMs <= 45_000L -> 280_000L
+                else -> 320_000L
+            }
             extractedAudio = media.extractAudioTrack(
                 inputFile = audioSource,
                 maxDurationMs = trimDurationMs,
@@ -244,8 +230,8 @@ class StickerEngine(
             )
             if (extractedAudio != null && extractedAudio.isOggOpus) {
                 soundSha256 = AnimatedWebpEncoder.computeSha256Base64(extractedAudio.file.readBytes())
-            } else if (extractedAudio != null) {
-                warning = "Encoder Opus perangkat tidak tersedia; audio fallback M4A."
+            } else if (extractedAudio == null) {
+                warning = "Audio video tidak dapat di-transcode ke Ogg/Opus."
             }
         }
 
@@ -286,6 +272,8 @@ class StickerEngine(
         }
 
         val highQuality = normalizedMode == "QUALITY"
+        val webpTargetBytes = settings.stickerTargetKb.coerceIn(200, 4096).toLong() * 1024L
+        val webpCeilingBytes = maxOf(webpTargetBytes, settings.stickerMaxKb.coerceIn(300, 5120).toLong() * 1024L)
         var plan = AdaptiveFpsController.createInitialPlan(
             meta = meta,
             targetKb = settings.stickerTargetKb,
@@ -294,7 +282,7 @@ class StickerEngine(
             maxFps = overridePreset?.fps ?: settings.stickerMaxFps,
             initialQuality = overridePreset?.quality ?: settings.stickerWebpQuality,
             highQualityMode = highQuality,
-            reservedAudioBytes = actualAudioBytes
+            reservedAudioBytes = 0L
         )
         if (overridePreset != null) {
             val aspect = AdaptiveFpsController.aspectSize(meta.width, meta.height, meta.rotationDegrees, overridePreset.maxDimension)
@@ -309,21 +297,17 @@ class StickerEngine(
         val packId = "nexus-${settings.stickerPackName.lowercase().replace(Regex("[^a-z0-9]"), "")}"
         val outWebp = media.createTempFile("anim_stk", "webp")
         var retried = false
+        var boostedOnce = false
         var lastError: String? = null
-        val safeCombinedTarget = if (settings.stickerMaxKb <= 1024) {
-            minOf(strictCombinedCap, AdaptiveFpsController.HARD_MAX_BYTES)
-        } else {
-            strictCombinedCap
-        }
 
         for (pass in 0..3) {
             try {
                 val rawTimestamps = AdaptiveFpsController.buildMonotonicTimestampsUs(plan.trimDurationMs, plan.targetFps)
                 val maxFramesCap = when (pass) {
-                    0 -> 140
-                    1 -> 84
-                    2 -> 42
-                    else -> 20
+                    0 -> 240
+                    1 -> 120
+                    2 -> 60
+                    else -> 30
                 }
                 val timestamps = downsampleTimestamps(rawTimestamps, maxFramesCap)
 
@@ -358,16 +342,16 @@ class StickerEngine(
                 )
                 report = AnimatedWebpEncoder.validateWebpFile(outWebp)
 
+                // Tune frame density (FPS) smoothly toward ~1 MB target without discarding the sticker
                 var subAttempt = 0
                 val minSubFrames = if (plan.trimDurationMs > 60_000L) 3 else 4
-                while (report.isValid && (report.totalSizeBytes + actualAudioBytes) > safeCombinedTarget &&
-                    activeFrames.size > minSubFrames && subAttempt < 5
+                while (report.isValid && report.totalSizeBytes > webpCeilingBytes &&
+                    activeFrames.size > minSubFrames && subAttempt < 4
                 ) {
                     subAttempt++
                     retried = true
-                    val availableWebp = (safeCombinedTarget - actualAudioBytes - 8_192L).coerceAtLeast(32_768L)
-                    val ratio = availableWebp.toDouble() / report.totalSizeBytes.coerceAtLeast(1L).toDouble()
-                    val targetCount = (activeFrames.size * ratio * 0.88).toInt()
+                    val ratio = webpTargetBytes.toDouble() / report.totalSizeBytes.coerceAtLeast(1L).toDouble()
+                    val targetCount = (activeFrames.size * ratio * 0.94).toInt()
                         .coerceIn(minSubFrames, activeFrames.size - 1)
                     activeFrames = subsampleFramesPreservingDuration(activeFrames, targetCount)
                     AnimatedWebpEncoder.muxAnimatedWebp(
@@ -393,12 +377,27 @@ class StickerEngine(
                     throw IllegalStateException(report.reason)
                 }
 
-                val combinedBytes = report.totalSizeBytes + actualAudioBytes
-                val fitsStrict = combinedBytes <= safeCombinedTarget
-                if (fitsStrict || pass == 3) {
-                    if (!fitsStrict && settings.stickerMaxKb <= 1024) {
-                        lastError = "Ukuran gabungan (${combinedBytes / 1024}KB) masih melebihi batas wajib 1 MB."
-                        break
+                // If initial WebP is significantly under ~1 MB and FPS headroom exists, step FPS up once
+                if (pass == 0 && !boostedOnce && overridePreset == null && report.totalSizeBytes < (webpTargetBytes * 0.60).toLong()) {
+                    val boosted = AdaptiveFpsController.stepUpPlan(
+                        previous = plan,
+                        actualBytes = report.totalSizeBytes,
+                        meta = meta,
+                        targetBytes = webpTargetBytes,
+                        maxFpsAllowed = settings.stickerMaxFps
+                    )
+                    if (boosted != null) {
+                        boostedOnce = true
+                        plan = boosted
+                        continue
+                    }
+                }
+
+                val withinCeiling = report.totalSizeBytes <= webpCeilingBytes
+                if (withinCeiling || pass == 3) {
+                    if (!withinCeiling) {
+                        val sizeWarn = "WebP selesai (${report.totalSizeBytes / 1024}KB) sedikit di atas ${webpCeilingBytes / 1024}KB."
+                        warning = if (warning == null) sizeWarn else "$warning | $sizeWarn"
                     }
                     val effectiveFps = ((activeFrames.size * 1000.0) / plan.trimDurationMs.coerceAtLeast(100L))
                         .toInt().coerceAtLeast(1)
@@ -406,7 +405,7 @@ class StickerEngine(
                     repo.log(
                         "INFO",
                         "StickerEngine",
-                        "SoundSticker selesai: WebP=${report.totalSizeBytes / 1024}KB + Audio=${actualAudioBytes / 1024}KB = ${combinedBytes / 1024}KB, ${report.frameCount}f (${report.totalDurationMs}ms), ${plan.targetWidth}x${plan.targetHeight} Q${plan.quality}"
+                        "SoundSticker selesai: WebP=${report.totalSizeBytes / 1024}KB + OGG=${actualAudioBytes / 1024}KB, ${report.frameCount}f @ ${effectiveFps}fps (${report.totalDurationMs}ms), ${plan.targetWidth}x${plan.targetHeight} Q${plan.quality}"
                     )
                     if (meta.durationMs > plan.trimDurationMs) {
                         val trimMsg = "Video dipotong ke ${plan.trimDurationMs / 1000}s sesuai batas durasi."
@@ -444,15 +443,15 @@ class StickerEngine(
                     stepped
                 } else {
                     val fallbackDim = when (pass) {
-                        0 -> 224
-                        1 -> 192
-                        else -> 160
+                        0 -> 256
+                        1 -> 224
+                        else -> 192
                     }
                     val aspect = AdaptiveFpsController.aspectSize(meta.width, meta.height, meta.rotationDegrees, fallbackDim)
                     plan.copy(
                         targetWidth = aspect.first,
                         targetHeight = aspect.second,
-                        quality = (plan.quality - 12).coerceAtLeast(22),
+                        quality = (plan.quality - 10).coerceAtLeast(24),
                         targetFps = (plan.targetFps - 2).coerceAtLeast(1)
                     )
                 }

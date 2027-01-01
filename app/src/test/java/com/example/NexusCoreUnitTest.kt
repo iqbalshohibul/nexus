@@ -319,7 +319,7 @@ class NexusCoreUnitTest {
     }
 
     @Test
-    fun adaptiveFpsController_supports120sClipAndReservesAudioInside1Mb() {
+    fun adaptiveFpsController_supports120sClipAndTunesFpsToward1Mb() {
         val meta = VideoMetadata(
             durationMs = 150_000L,
             width = 1080,
@@ -330,29 +330,84 @@ class NexusCoreUnitTest {
             hasAudio = true,
             fileSizeBytes = 55_000_000L
         )
-        val audioBytes = 215_000L
         val plan = AdaptiveFpsController.createInitialPlan(
             meta = meta,
-            targetKb = 850,
-            maxKb = 1000,
+            targetKb = 950,
+            maxKb = 1024,
             maxDurationSec = 120,
             maxFps = 15,
-            initialQuality = 72,
-            reservedAudioBytes = audioBytes
+            initialQuality = 72
         )
         assertEquals(120_000L, plan.trimDurationMs)
-        assertTrue(
-            "WebP budget (${plan.maxBytes}) + Audio ($audioBytes) + EXIF reserve must stay <= 1 MB",
-            plan.maxBytes + audioBytes <= AdaptiveFpsController.HARD_MAX_BYTES
+        assertEquals(1024L * 1024L, plan.maxBytes)
+
+        val steppedDown = AdaptiveFpsController.stepDownPlan(plan.copy(targetFps = 10), 1_600_000L, meta, 1)
+        assertNotNull(steppedDown)
+        assertTrue(steppedDown!!.targetFps < 10)
+
+        val steppedUp = AdaptiveFpsController.stepUpPlan(
+            previous = plan.copy(targetFps = 4),
+            actualBytes = 320_000L,
+            meta = meta,
+            targetBytes = 950L * 1024L,
+            maxFpsAllowed = 15
         )
+        assertNotNull(steppedUp)
+        assertTrue(steppedUp!!.targetFps > 4)
 
         val matrix = AdaptiveFpsController.buildOptionsMatrix(
             meta = meta,
             maxDurationSec = 120,
-            initialQuality = 72,
-            reservedAudioBytes = audioBytes
+            initialQuality = 72
         )
         assertEquals(6, matrix.size)
         assertTrue(matrix.any { it.fits1Mb })
+    }
+
+    @Test
+    fun oggOpusTranscoder_concentusEncodesValidRfc7845OggOpusAudio() {
+        val sampleRate = 48_000
+        val seconds = 2
+        val pcm = ShortArray(sampleRate * seconds) { i ->
+            val angle = 2.0 * Math.PI * 440.0 * i / sampleRate
+            (kotlin.math.sin(angle) * 12_000.0).toInt().toShort()
+        }
+        val oggBytes = com.example.engine.media.OggOpusTranscoder.encodePcmWithConcentus(pcm, bitrateBps = 24_000)
+        assertTrue("Concentus should produce non-empty OGG/Opus bytes", oggBytes.size > 500)
+        val report = com.example.engine.media.OggOpusWriter.validateOggOpus(oggBytes)
+        assertTrue("Concentus OGG/Opus must validate cleanly: ${report.reason}", report.isValid)
+        assertTrue(report.hasOpusHead)
+        assertTrue(report.hasOpusTags)
+        assertTrue(report.hasEos)
+        assertTrue("Expected ~2000ms duration, got ${report.durationMs}ms", report.durationMs in 1800L..2200L)
+    }
+
+    @Test
+    fun wibTime_formatsUtcTimestampsInAsiaJakartaWib() {
+        val prevTz = java.util.TimeZone.getDefault()
+        try {
+            // Force UTC as JVM default to prove WibTime always renders UTC+7 WIB
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"))
+            // 2026-01-01T00:15:30Z -> 2026-01-01 07:15:30 WIB
+            val epochMs = 1767226530000L
+            assertEquals("2026-01-01 07:15:30 WIB", com.example.data.model.WibTime.formatFullDateTime(epochMs))
+            assertEquals("07:15:30 WIB", com.example.data.model.WibTime.formatTime(epochMs))
+            assertTrue(com.example.data.model.WibTime.formatDateTime(epochMs).endsWith("07:15:30 WIB"))
+        } finally {
+            java.util.TimeZone.setDefault(prevTz)
+        }
+    }
+
+    @Test
+    fun commandCatalogAndProfiles_resolveAntieditAndCompanionProfiles() {
+        assertEquals("antiedit", CommandCatalog.resolve("antiedit")?.name)
+        assertEquals("antiedit", CommandCatalog.resolve("editlog")?.name)
+        assertEquals("antiedit", CommandCatalog.resolve("lastedited")?.name)
+        assertEquals("peek", CommandCatalog.resolve("peek")?.name)
+
+        assertEquals("SAFARI_MACOS", com.example.data.repository.NexusRepository.normalizeCompanionProfile("safari"))
+        assertEquals("CHROME_ANDROID", com.example.data.repository.NexusRepository.normalizeCompanionProfile("chrome_android"))
+        assertEquals("WINDOWS", com.example.data.repository.NexusRepository.normalizeCompanionProfile("windows"))
+        assertEquals("ANDROID", com.example.data.repository.NexusRepository.normalizeCompanionProfile("android"))
     }
 }

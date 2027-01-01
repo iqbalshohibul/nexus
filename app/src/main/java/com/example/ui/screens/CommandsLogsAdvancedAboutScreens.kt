@@ -15,10 +15,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.model.CommandCatalog
+import com.example.data.model.WibTime
 import com.example.ui.NexusViewModel
 import com.example.ui.components.*
-import java.text.SimpleDateFormat
-import java.util.*
 import kotlin.math.roundToInt
 
 @Composable
@@ -144,7 +143,6 @@ fun ActivityLogsScreen(viewModel: NexusViewModel) {
     var tab by remember { mutableIntStateOf(0) }
     var levelFilter by remember { mutableStateOf("ALL") }
     var pendingErrorsOnly by remember { mutableStateOf(true) }
-    val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     val saveLogLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.CreateDocument("text/plain")
@@ -236,7 +234,7 @@ fun ActivityLogsScreen(viewModel: NexusViewModel) {
                         NexusCard(contentPadding = PaddingValues(12.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text("[${log.level}] ${log.module}", style = MaterialTheme.typography.labelMedium, color = color)
-                                Text(fmt.format(Date(log.timestamp)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(WibTime.formatTime(log.timestamp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Spacer(Modifier.height(4.dp))
                             Text(log.message, style = MaterialTheme.typography.bodySmall)
@@ -265,9 +263,10 @@ fun ActivityLogsScreen(viewModel: NexusViewModel) {
                     items(jobs, key = { it.jobId }) { job ->
                         NexusCard(contentPadding = PaddingValues(12.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("${job.jobType} • ${job.title}", style = MaterialTheme.typography.titleSmall)
+                                Text("${job.jobType} • ${job.title}", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                                 Text("${job.status} (${job.durationMs}ms)", style = MaterialTheme.typography.labelSmall, color = if (job.status == "SUCCESS") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
                             }
+                            Text(WibTime.formatDateTime(job.createdAt), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (job.outputInfo.isNotBlank()) {
                                 Text(job.outputInfo, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }

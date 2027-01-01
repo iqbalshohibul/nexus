@@ -52,7 +52,7 @@ data class BotSettings(
     // Core
     val botEnabled: Boolean = true,
     val backendMode: String = "EMBEDDED", // EMBEDDED, EXTERNAL
-    val companionProfile: String = "CHROME", // CHROME (stabil) | ANDROID (ViewOnce companion)
+    val companionProfile: String = "SAFARI_MACOS", // SAFARI_MACOS, CHROME_ANDROID, WINDOWS, ANDROID, CHROME
     val allowSelfChatCommands: Boolean = true,
     val prefix: String = ".",
     val ownerNumber: String = "",
@@ -62,27 +62,29 @@ data class BotSettings(
     val stickerEnabled: Boolean = true,
     val autoSticker: Boolean = false,
     val antiDeleteEnabled: Boolean = true,
+    val antiEditEnabled: Boolean = true,
     val viewOnceEnabled: Boolean = true,
     val autoPeekViewOnce: Boolean = true,
     val downloaderEnabled: Boolean = true,
     val groupEnabled: Boolean = true,
     val aiEnabled: Boolean = true,
-    // Sticker settings (customizable — no hardcoded 1MB/10s ceiling)
+    // Sticker settings (FPS-adaptive WebP approaching ~1 MB + native Ogg/Opus)
     val stickerPackName: String = "NEXUS Bot",
     val stickerAuthor: String = "NEXUS MD",
-    val stickerTargetKb: Int = 850,
-    val stickerMaxKb: Int = 1000,
+    val stickerTargetKb: Int = 950,
+    val stickerMaxKb: Int = 1024,
     val stickerMaxDurationSec: Int = 120,
     val stickerMaxFps: Int = 15,
     val stickerWebpQuality: Int = 72,
     val stickerIncludeAudioOpus: Boolean = true,
     val stickerOutputMode: String = "AUTO", // AUTO, MUTE, AUDIO, MP4, SPLIT, QUALITY
     val stickerAutoRetry: Boolean = true,
-    // Anti-Delete settings
+    // Anti-Delete & Anti-Edit settings
     val antiDeletePrivate: Boolean = true,
     val antiDeleteGroup: Boolean = true,
     val antiDeleteSaveMedia: Boolean = true,
     val antiDeleteTargetJid: String = "",
+    val antiEditTargetJid: String = "",
     val antiDeleteRetentionDays: Int = 7,
     val antiDeleteMaxStorageMb: Int = 250,
     // ViewOnce settings
@@ -168,9 +170,10 @@ object CommandCatalog {
         CommandDefinition("ttp", listOf("attp"), "Sticker", "Buat sticker teks tajam dengan outline", ".ttp Halo Dunia"),
         CommandDefinition("meme", emptyList(), "Sticker", "Tambahkan teks atas|bawah ke foto jadi sticker", ".meme Atas|Bawah"),
         // Privacy / Recovery
-        CommandDefinition("ghost", emptyList(), "Anti-Delete", "Lihat pesan terhapus terakhir yang tercatat", ".ghost", requiresBackend = true),
+        CommandDefinition("ghost", emptyList(), "Anti-Delete", "Lihat pesan terhapus terakhir yang tercatat (WIB)", ".ghost", requiresBackend = true),
+        CommandDefinition("antiedit", listOf("editlog", "lastedited"), "Anti-Delete", "Pantau pesan diedit (Asli vs Baru) & atur on|off", ".antiedit | .antiedit on|off", requiresBackend = true),
         CommandDefinition("peek", emptyList(), "ViewOnce", "Peek ViewOnce via reply atau atur auto/dest/watch (pola Al-Jin)", ".peek (reply) | .peek auto on|off | .peek dest owner|chat", requiresBackend = true),
-        CommandDefinition("lurk", emptyList(), "Anti-Delete", "Ringkasan statistik event pesan terhapus", ".lurk"),
+        CommandDefinition("lurk", emptyList(), "Anti-Delete", "Ringkasan statistik pesan terhapus & diedit", ".lurk"),
         // Downloader
         CommandDefinition("dl", emptyList(), "Downloader", "Deteksi otomatis platform & unduh URL media", ".dl <url>"),
         CommandDefinition("play", listOf("yt", "yta"), "Downloader", "Unduh audio YouTube via provider legal", ".yta <url>", requiresBackend = true),

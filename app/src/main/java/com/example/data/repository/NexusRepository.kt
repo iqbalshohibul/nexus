@@ -43,8 +43,10 @@ class NexusRepository(
     }
 
     val deletedMessagesFlow: Flow<List<MessageRecordEntity>> = messageDao.observeDeleted()
+    val editedMessagesFlow: Flow<List<MessageRecordEntity>> = messageDao.observeEdited()
     val totalMessagesCountFlow: Flow<Int> = messageDao.observeTotalCount()
     val deletedMessagesCountFlow: Flow<Int> = messageDao.observeDeletedCount()
+    val editedMessagesCountFlow: Flow<Int> = messageDao.observeEditedCount()
     val viewOnceFlow: Flow<List<ViewOnceRecordEntity>> = viewOnceDao.observeAll()
     val commandStatsFlow: Flow<List<CommandStatEntity>> = commandStatDao.observeAll()
     val totalCommandSuccessFlow: Flow<Long> = commandStatDao.observeTotalSuccess()
@@ -113,6 +115,10 @@ class NexusRepository(
 
     suspend fun markMessageDeleted(messageId: String, deletedAt: Long = System.currentTimeMillis()): Boolean {
         return messageDao.markDeleted(messageId, deletedAt) > 0
+    }
+
+    suspend fun markMessageEdited(messageId: String, editedText: String, editedAt: Long = System.currentTimeMillis()): Boolean {
+        return messageDao.markEdited(messageId, editedText, editedAt) > 0
     }
 
     suspend fun updateMessageMedia(messageId: String, path: String?, size: Long, available: Boolean) {
@@ -238,7 +244,7 @@ class NexusRepository(
         return BotSettings(
             botEnabled = b("botEnabled", true),
             backendMode = s("backendMode", "EMBEDDED").let { if (it == "EXTERNAL") "EXTERNAL" else "EMBEDDED" },
-            companionProfile = s("companionProfile", "CHROME").let { if (it.equals("ANDROID", true)) "ANDROID" else "CHROME" },
+            companionProfile = normalizeCompanionProfile(s("companionProfile", "SAFARI_MACOS")),
             allowSelfChatCommands = b("allowSelfChatCommands", true),
             prefix = s("prefix", ".").ifBlank { "." },
             ownerNumber = s("ownerNumber", ""),
@@ -247,6 +253,7 @@ class NexusRepository(
             stickerEnabled = b("stickerEnabled", true),
             autoSticker = b("autoSticker", false),
             antiDeleteEnabled = b("antiDeleteEnabled", true),
+            antiEditEnabled = b("antiEditEnabled", true),
             viewOnceEnabled = b("viewOnceEnabled", true),
             autoPeekViewOnce = b("autoPeekViewOnce", true),
             downloaderEnabled = b("downloaderEnabled", true),
@@ -254,8 +261,8 @@ class NexusRepository(
             aiEnabled = b("aiEnabled", true),
             stickerPackName = s("stickerPackName", "NEXUS Bot"),
             stickerAuthor = s("stickerAuthor", "NEXUS MD"),
-            stickerTargetKb = i("stickerTargetKb", 850).coerceIn(200, 4096),
-            stickerMaxKb = i("stickerMaxKb", 1000).coerceIn(300, 5120),
+            stickerTargetKb = i("stickerTargetKb", 950).coerceIn(200, 4096),
+            stickerMaxKb = i("stickerMaxKb", 1024).coerceIn(300, 5120),
             stickerMaxDurationSec = i("stickerMaxDurationSec", 120).coerceIn(2, 120),
             stickerMaxFps = i("stickerMaxFps", 15).coerceIn(1, 30),
             stickerWebpQuality = i("stickerWebpQuality", 72).coerceIn(20, 100),
@@ -266,6 +273,7 @@ class NexusRepository(
             antiDeleteGroup = b("antiDeleteGroup", true),
             antiDeleteSaveMedia = b("antiDeleteSaveMedia", true),
             antiDeleteTargetJid = s("antiDeleteTargetJid", ""),
+            antiEditTargetJid = s("antiEditTargetJid", ""),
             antiDeleteRetentionDays = i("antiDeleteRetentionDays", 7).coerceIn(1, 90),
             antiDeleteMaxStorageMb = i("antiDeleteMaxStorageMb", 250).coerceIn(20, 2000),
             viewOnceNotify = b("viewOnceNotify", true),
@@ -313,6 +321,7 @@ class NexusRepository(
         "stickerEnabled" to st.stickerEnabled.toString(),
         "autoSticker" to st.autoSticker.toString(),
         "antiDeleteEnabled" to st.antiDeleteEnabled.toString(),
+        "antiEditEnabled" to st.antiEditEnabled.toString(),
         "viewOnceEnabled" to st.viewOnceEnabled.toString(),
         "autoPeekViewOnce" to st.autoPeekViewOnce.toString(),
         "downloaderEnabled" to st.downloaderEnabled.toString(),
@@ -332,6 +341,7 @@ class NexusRepository(
         "antiDeleteGroup" to st.antiDeleteGroup.toString(),
         "antiDeleteSaveMedia" to st.antiDeleteSaveMedia.toString(),
         "antiDeleteTargetJid" to st.antiDeleteTargetJid,
+        "antiEditTargetJid" to st.antiEditTargetJid,
         "antiDeleteRetentionDays" to st.antiDeleteRetentionDays.toString(),
         "antiDeleteMaxStorageMb" to st.antiDeleteMaxStorageMb.toString(),
         "viewOnceNotify" to st.viewOnceNotify.toString(),
@@ -365,4 +375,15 @@ class NexusRepository(
         "logLevel" to st.logLevel,
         "darkTheme" to st.darkTheme.toString()
     )
+
+    companion object {
+        fun normalizeCompanionProfile(raw: String): String = when (raw.trim().uppercase()) {
+            "SAFARI_MACOS", "SAFARI", "MACOS" -> "SAFARI_MACOS"
+            "CHROME_ANDROID" -> "CHROME_ANDROID"
+            "WINDOWS", "WINDOWS_DESKTOP", "DESKTOP" -> "WINDOWS"
+            "ANDROID" -> "ANDROID"
+            "CHROME", "CHROME_LINUX" -> "CHROME"
+            else -> "SAFARI_MACOS"
+        }
+    }
 }

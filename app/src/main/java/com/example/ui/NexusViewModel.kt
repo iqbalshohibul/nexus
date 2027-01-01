@@ -22,9 +22,6 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 data class ActionBanner(
     val text: String,
@@ -41,6 +38,7 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
     private val mediaEngine = container.mediaEngine
     private val aiEngine = container.aiEngine
     private val downloaderEngine = container.downloaderEngine
+    private val viewOnceEngine = container.viewOnceEngine
     private val commandRouter = container.commandRouter
 
     val settings: StateFlow<BotSettings> = repo.settingsFlow
@@ -66,12 +64,16 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
     val deletedMessagesCount: StateFlow<Int> = repo.deletedMessagesCountFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val editedMessagesCount: StateFlow<Int> = repo.editedMessagesCountFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
     val totalCommandSuccess: StateFlow<Long> = repo.totalCommandSuccessFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
     val totalCommandError: StateFlow<Long> = repo.totalCommandErrorFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
     val deletedMessages: StateFlow<List<MessageRecordEntity>> = repo.deletedMessagesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val editedMessages: StateFlow<List<MessageRecordEntity>> = repo.editedMessagesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val antiDeleteFilters: StateFlow<List<AntiDeleteFilterEntity>> = repo.antiDeleteFiltersFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -241,7 +243,7 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setCompanionProfile(profile: String) {
-        val normalized = if (profile.equals("ANDROID", true)) "ANDROID" else "CHROME"
+        val normalized = com.example.data.repository.NexusRepository.normalizeCompanionProfile(profile)
         viewModelScope.launch {
             repo.updateSetting("companionProfile", normalized)
             if (backend.status.value == ConnectionStatus.CONNECTED) {
@@ -544,16 +546,15 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // Diagnostic Log Export (Download via SAF & Share via FileProvider)
+    // Diagnostic Log Export (Download via SAF & Share via FileProvider) - WIB (UTC+7)
     private fun buildDiagnosticLogReport(errorsOnly: Boolean): String {
-        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
         val logs = recentLogs.value.let { list ->
             if (errorsOnly) list.filter { it.level == "ERROR" || it.level == "WARN" } else list
         }
         val t = telemetry.value
         return buildString {
             append("=== NEXUS WHATSAPP BOT DIAGNOSTIC LOG ===\n")
-            append("Generated: ${fmt.format(Date())}\n")
+            append("Generated: ${WibTime.formatFullDateTime()}\n")
             append("Filter: ${if (errorsOnly) "ERROR & WARN" else "SEMUA LOG"}\n")
             append("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})\n")
             append("${getDeviceHeadroomSummary()}\n")
@@ -569,7 +570,7 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
                 append("(Tidak ada log yang cocok dengan filter ini)\n")
             } else {
                 logs.forEach { log ->
-                    append("[${fmt.format(Date(log.timestamp))}] [${log.level}] [${log.module}] ${log.message}\n")
+                    append("[${WibTime.formatFullDateTime(log.timestamp)}] [${log.level}] [${log.module}] ${log.message}\n")
                 }
             }
         }
@@ -699,6 +700,61 @@ class NexusViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             repo.clearDeletedMessages()
             _banner.value = ActionBanner("Riwayat pesan terhapus dibersihkan.")
+        }
+    }
+
+    fun fetchViewOnceFromBackendCache(record: ViewOnceRecordEntity) {
+        viewModelScope.launch {
+            val (ok, msg) = viewOnceEngine.fetchFromBackendCache(record)
+            _banner.value = ActionBanner(msg, isError = !ok)
+        }
+    }
+
+    fun sendViewOnceToWhatsApp(record: ViewOnceRecordEntity, targetRaw: String = "self") {
+        viewModelScope.launch {
+            var activePath = record.localPath
+            var activeMime = record.mimeType
+            if (activePath.isNullOrBlank() || !File(activePath).exists()) {
+                val (ok, msg) = viewOnceEngine.fetchFromBackendCache(record)
+                if (!ok) {
+                    _banner.value = ActionBanner(msg, isError = true)
+                    return@launch
+                }
+                val updated = viewOnceRecords.value.firstOrNull { it.messageId == record.messageId }
+                activePath = updated?.localPath
+                activeMime = updated?.mimeType ?: activeMime
+            }
+            val file = activePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            if (file == null) {
+                _banner.value = ActionBanner("Media ViewOnce tidak ditemukan di cache lokal maupun backend.", isError = true)
+                return@launch
+            }
+            val target = if (targetRaw.isBlank() || targetRaw.equals("self", ignoreCase = true)) {
+                backend.resolveSelfJid().ifBlank { "self" }
+            } else {
+                targetRaw.trim()
+            }
+            val mime = activeMime.ifBlank {
+                when (record.mediaType.uppercase()) {
+                    "VIDEO" -> "video/mp4"
+                    "AUDIO" -> "audio/ogg; codecs=opus"
+                    "STICKER" -> "image/webp"
+                    else -> "image/jpeg"
+                }
+            }
+            val caption = "[VIEWONCE • CACHE]\nPengirim: ${record.senderName}\nTipe: ${record.mediaType}\nWaktu: ${WibTime.formatDateTime(record.timestamp)}"
+            val res = backend.sendMediaFile(
+                chatJid = target,
+                file = file,
+                mimeType = mime,
+                caption = caption,
+                fileName = file.name
+            )
+            _banner.value = if (res.ok) {
+                ActionBanner("Media ViewOnce berhasil dikirim ke WA (${if (target == "self") "Tertaut" else target}).")
+            } else {
+                ActionBanner("Gagal mengirim ViewOnce: ${res.message}", isError = true)
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 package com.example.engine.core
 
 import com.example.data.model.CommandCatalog
+import com.example.data.model.WibTime
 import com.example.data.repository.NexusRepository
 import com.example.engine.features.*
 import com.example.engine.media.MediaProcessingEngine
@@ -44,6 +45,10 @@ class CommandRouter(
             "revoke" -> {
                 val res = antiDelete.handleRevokeEvent(event)
                 return CommandExecutionResult(true, true, "revoke", res)
+            }
+            "edit" -> {
+                val res = antiDelete.handleEditEvent(event)
+                return CommandExecutionResult(true, true, "edit", res)
             }
             "view_once" -> {
                 val res = viewOnce.handleViewOnceEvent(event)
@@ -98,7 +103,7 @@ class CommandRouter(
 
     private fun looksLikeBotReply(text: String): Boolean {
         val prefixes = listOf(
-            "[ANTI-DELETE]", "[VIEWONCE]", "[MODERATION]",
+            "[ANTI-DELETE]", "[ANTI-EDIT]", "[VIEWONCE]", "[PEEK VIEWONCE]", "[MODERATION]",
             "*NEXUS WHATSAPP BOT*", "Pong! Latensi", "Status WA:",
             "Auto-Sticker", "Uptime bot:", "Bot: ON", "Bot: OFF",
             "Sticker dikirim", "Gagal membuat stiker", "Kirim foto/video dengan caption"
@@ -196,6 +201,7 @@ class CommandRouter(
                 val st = backend.status.value.label
                 val text = buildString {
                     append("Status WA: $st\n")
+                    append("Waktu: ${WibTime.formatDateTime()}\n")
                     append("Uptime: ${formatDuration(t.uptimeMs)}\n")
                     append("RAM: ${t.usedRamMb}/${t.maxRamMb} MB\n")
                     append("Worker CMD: ${t.activeCommandWorkers}/${t.commandWorkersTotal} (Q:${t.commandQueueDepth})\n")
@@ -204,11 +210,11 @@ class CommandRouter(
                 }
                 Triple(true, text, false)
             }
-            "uptime" -> Triple(true, "Uptime bot: ${formatDuration(dispatcher.telemetry.value.uptimeMs)}", false)
+            "uptime" -> Triple(true, "Uptime bot: ${formatDuration(dispatcher.telemetry.value.uptimeMs)} (${WibTime.formatTime()})", false)
             "settings" -> Triple(true, buildString {
                 append("Bot: ${if (settings.botEnabled) "ON" else "OFF"} | Prefix: ${settings.prefix}\n")
                 append("Sticker: ${onOff(settings.stickerEnabled)} (target ${settings.stickerTargetKb}KB)\n")
-                append("Anti-Delete: ${onOff(settings.antiDeleteEnabled)}\n")
+                append("Anti-Delete: ${onOff(settings.antiDeleteEnabled)} | Anti-Edit: ${onOff(settings.antiEditEnabled)}\n")
                 append("ViewOnce: ${onOff(settings.viewOnceEnabled)}\n")
                 append("Downloader: ${onOff(settings.downloaderEnabled)}\n")
                 append("Group Mod: ${onOff(settings.groupEnabled)}\n")
@@ -219,12 +225,41 @@ class CommandRouter(
                 Triple(true, "Owner NEXUS Bot: $owner", false)
             }
             "lurk", "ghost" -> {
-                val count = repo.deletedMessagesCountFlow.first()
+                val delCount = repo.deletedMessagesCountFlow.first()
+                val editCount = repo.editedMessagesCountFlow.first()
                 val latest = repo.deletedMessagesFlow.first().firstOrNull()
                 if (latest == null) {
-                    Triple(true, "Belum ada pesan terhapus yang tercatat (total: $count).", false)
+                    Triple(true, "Belum ada pesan terhapus (Total terhapus: $delCount | Diedit: $editCount).", false)
                 } else {
-                    Triple(true, "Total terhapus: $count\nTerakhir: [${latest.messageType}] ${latest.senderName} - ${latest.textContent.ifBlank { latest.caption.ifBlank { "(media)" } }}", false)
+                    val waktu = WibTime.formatDateTime(latest.deletedAt ?: latest.timestamp)
+                    Triple(true, "Total terhapus: $delCount | Diedit: $editCount\nTerakhir ($waktu): [${latest.messageType}] ${latest.senderName} - ${latest.textContent.ifBlank { latest.caption.ifBlank { "(media)" } }}", false)
+                }
+            }
+            "antiedit" -> {
+                val sub = args.trim().lowercase()
+                when (sub) {
+                    "on", "off" -> {
+                        val enable = sub == "on"
+                        repo.updateSetting("antiEditEnabled", enable.toString())
+                        backend.syncConfigToBackend()
+                        Triple(true, "Anti-Edit diatur ke ${onOff(enable)}.", false)
+                    }
+                    else -> {
+                        val count = repo.editedMessagesCountFlow.first()
+                        val latest = repo.editedMessagesFlow.first().firstOrNull()
+                        if (latest == null) {
+                            Triple(true, "Anti-Edit: ${onOff(settings.antiEditEnabled)} | Belum ada pesan diedit tercatat.", false)
+                        } else {
+                            val waktu = WibTime.formatDateTime(latest.editedAt ?: latest.timestamp)
+                            val orig = latest.textContent.ifBlank { latest.caption }.ifBlank { "(kosong)" }
+                            val edited = latest.editedText.ifBlank { "(kosong)" }
+                            Triple(
+                                true,
+                                "Anti-Edit: ${onOff(settings.antiEditEnabled)} | Total: $count\nWaktu: $waktu\nDari: ${latest.senderName}\nAsli: $orig\nBaru: $edited",
+                                false
+                            )
+                        }
+                    }
                 }
             }
             "peek" -> {
@@ -320,31 +355,48 @@ class CommandRouter(
             return false to "Perintah .$cmd memerlukan gambar/video di WhatsApp (atau gunakan Sticker Lab di aplikasi)."
         }
 
-        // Prefer directly attached media; otherwise use quoted message media
+        // Prefer directly attached media; otherwise use quoted message media (with Go messageId cache fallback)
         val mediaId = event.mediaId.ifBlank { event.quotedMediaId }
-        val mediaType = if (event.mediaId.isNotBlank()) event.messageType else event.quotedMessageType
-        val mime = if (event.mediaId.isNotBlank()) event.mimeType else event.quotedMimeType
+        var mediaType = if (event.mediaId.isNotBlank()) event.messageType else event.quotedMessageType
+        var mime = if (event.mediaId.isNotBlank()) event.mimeType else event.quotedMimeType
 
-        if (mediaId.isBlank()) {
-            return false to "Kirim foto/video dengan caption ${settings.prefix}$cmd, atau reply foto/video/stiker lalu ketik ${settings.prefix}$cmd."
+        if (mediaId.isBlank() && event.quotedMessageId.isBlank()) {
+            val detail = if (event.reason.isNotBlank()) "\nDetail: ${event.reason}" else ""
+            return false to "Kirim foto/video dengan caption ${settings.prefix}$cmd, atau reply foto/video/stiker lalu ketik ${settings.prefix}$cmd.$detail"
         }
 
-        val ext = when {
+        val initialExt = when {
             mime.contains("webp", true) || mediaType == "STICKER" -> "webp"
-            mime.contains("mp4", true) || mediaType == "VIDEO" -> "mp4"
+            mime.contains("video", true) || mime.contains("mp4", true) || mediaType == "VIDEO" -> "mp4"
             mime.contains("png", true) -> "png"
             else -> "jpg"
         }
 
-        val inputFile = mediaEngine.createTempFile("wa_in", ext)
+        val inputFile = mediaEngine.createTempFile("wa_in", initialExt)
         var outWebp: File? = null
         var outPng: File? = null
         var outAudio: File? = null
         var outMp4: File? = null
         try {
-            val okDownload = backend.downloadCachedMedia(mediaId, inputFile)
-            if (!okDownload) {
-                return false to "Gagal mengambil media dari backend cache. Kirim ulang media lalu coba lagi."
+            var okDownload = if (mediaId.isNotBlank()) backend.downloadCachedMedia(mediaId, inputFile) else false
+            if (!okDownload && event.quotedMessageId.isNotBlank()) {
+                val dl = backend.downloadViewOnceById(event.quotedMessageId, inputFile)
+                okDownload = dl.ok
+                if (dl.ok && dl.mimeType.isNotBlank()) {
+                    mime = dl.mimeType
+                    if (dl.mimeType.contains("video", true)) mediaType = "VIDEO"
+                    else if (dl.mimeType.contains("webp", true)) mediaType = "STICKER"
+                }
+            }
+            if (!okDownload || !inputFile.exists() || inputFile.length() == 0L) {
+                val detail = if (event.quotedMessageId.isNotBlank() && event.reason.isNotBlank()) "\nDetail: ${event.reason}" else ""
+                return false to "Gagal mengambil media dari backend cache. Kirim ulang media lalu coba lagi.$detail"
+            }
+            val ext = when {
+                mime.contains("webp", true) || mediaType == "STICKER" -> "webp"
+                mime.contains("video", true) || mime.contains("mp4", true) || mediaType == "VIDEO" -> "mp4"
+                mime.contains("png", true) -> "png"
+                else -> initialExt
             }
 
             if (cmd == "toimg") {
@@ -372,7 +424,7 @@ class CommandRouter(
                 ?: settings.stickerOutputMode
 
             val result = when {
-                mediaType == "VIDEO" || ext == "mp4" -> {
+                mediaType == "VIDEO" || mime.contains("video", true) || ext == "mp4" -> {
                     stickerEngine.createAnimatedStickerFromVideo(inputFile, mode = requestedMode)
                 }
                 cmd == "meme" -> {
@@ -513,11 +565,85 @@ class CommandRouter(
                 backend.syncConfigToBackend()
                 return Triple(true, "Watch & cache media ViewOnce diatur ke ${onOff(enable)}.", false)
             }
+            "last", "ambil", "cache", "latest" -> {
+                if (event.chatJid == "local_console") {
+                    return Triple(false, "Gunakan tombol 'Ambil Cache' di menu ViewOnce aplikasi untuk mengunduh ke penyimpanan lokal.", false)
+                }
+                val latestRes = backend.fetchLatestViewOnceMetadata()
+                val json = latestRes.data
+                if (!latestRes.ok || json == null) {
+                    return Triple(false, "Belum ada media ViewOnce tersimpan di cache backend (${latestRes.message}).", false)
+                }
+                val cachedMediaId = json.optString("mediaId")
+                val cachedMsgId = json.optString("messageId")
+                val cachedType = json.optString("mediaType", "IMAGE")
+                var mime = json.optString("mimeType").ifBlank {
+                    when (cachedType.uppercase()) {
+                        "VIDEO" -> "video/mp4"
+                        "AUDIO" -> "audio/ogg; codecs=opus"
+                        "STICKER" -> "image/webp"
+                        else -> "image/jpeg"
+                    }
+                }
+                val senderName = json.optString("senderName").ifBlank { json.optString("chatJid") }
+                val captionText = json.optString("caption")
+                val ts = json.optLong("timestamp", System.currentTimeMillis())
+                val ext = when {
+                    mime.contains("mp4", true) || cachedType.equals("VIDEO", true) -> "mp4"
+                    mime.contains("ogg", true) || mime.contains("opus", true) -> "ogg"
+                    mime.contains("webp", true) -> "webp"
+                    mime.contains("png", true) -> "png"
+                    else -> "jpg"
+                }
+                val tmpFile = mediaEngine.createTempFile("peek_last", ext)
+                try {
+                    var ok = if (cachedMediaId.isNotBlank()) backend.downloadCachedMedia(cachedMediaId, tmpFile) else false
+                    if (!ok && cachedMsgId.isNotBlank()) {
+                        val dl = backend.downloadViewOnceById(cachedMsgId, tmpFile)
+                        ok = dl.ok
+                        if (dl.ok && dl.mimeType.isNotBlank()) mime = dl.mimeType
+                    }
+                    if (!ok || !tmpFile.exists() || tmpFile.length() == 0L) {
+                        return Triple(false, "Gagal mengunduh media ViewOnce terakhir dari cache backend.", false)
+                    }
+                    val target = when {
+                        settings.viewOnceTargetJid.equals("chat", ignoreCase = true) -> event.chatJid
+                        settings.viewOnceTargetJid.isBlank() || settings.viewOnceTargetJid.equals("owner", ignoreCase = true) ->
+                            backend.resolveSelfJid().ifBlank { "self" }
+                        else -> settings.viewOnceTargetJid
+                    }
+                    val wibTime = WibTime.formatDateTime(ts)
+                    val caption = buildString {
+                        append("[PEEK VIEWONCE • CACHE]\n")
+                        append("Pengirim: $senderName\n")
+                        append("Tipe: $cachedType\n")
+                        append("Waktu: $wibTime")
+                        if (captionText.isNotBlank()) append("\nCaption: $captionText")
+                    }
+                    val sameChat = target == event.chatJid ||
+                        (target.substringBefore("@").isNotBlank() && target.substringBefore("@") == event.chatJid.substringBefore("@"))
+                    val res = backend.sendMediaFile(
+                        chatJid = target,
+                        file = tmpFile,
+                        mimeType = mime,
+                        caption = caption,
+                        fileName = "peek_viewonce.$ext",
+                        quotedId = if (sameChat) event.messageId else null
+                    )
+                    return if (res.ok) {
+                        Triple(true, "Media ViewOnce cache ($wibTime) berhasil diambil & dikirim ke ${if (sameChat) "chat ini" else "WA tertaut"}.", sameChat)
+                    } else {
+                        Triple(false, "Gagal mengirim media cache ViewOnce: ${res.message}", false)
+                    }
+                } finally {
+                    tmpFile.delete()
+                }
+            }
         }
 
-        // Manual Reply Recovery (Al-Jin peek.js style) when replying to ViewOnce / media
-        if (event.quotedMediaId.isNotBlank() && event.chatJid != "local_console") {
-            val mime = event.quotedMimeType.ifBlank {
+        // Manual Reply Recovery (Al-Jin peek.js + Go cache lookup fallback by quotedMessageId)
+        if ((event.quotedMediaId.isNotBlank() || event.quotedMessageId.isNotBlank()) && event.chatJid != "local_console") {
+            var mime = event.quotedMimeType.ifBlank {
                 when (event.quotedMessageType) {
                     "VIDEO" -> "video/mp4"
                     "AUDIO" -> "audio/ogg; codecs=opus"
@@ -525,17 +651,39 @@ class CommandRouter(
                     else -> "image/jpeg"
                 }
             }
-            val ext = when {
-                mime.contains("mp4") -> "mp4"
-                mime.contains("ogg") || mime.contains("opus") -> "ogg"
-                mime.contains("webp") -> "webp"
-                mime.contains("png") -> "png"
+            var ext = when {
+                mime.contains("mp4", true) -> "mp4"
+                mime.contains("ogg", true) || mime.contains("opus", true) -> "ogg"
+                mime.contains("webp", true) -> "webp"
+                mime.contains("png", true) -> "png"
                 else -> "jpg"
             }
             val tmpFile = mediaEngine.createTempFile("peek_vo", ext)
             try {
-                if (!backend.downloadCachedMedia(event.quotedMediaId, tmpFile)) {
-                    return Triple(false, "Gagal mengunduh media ViewOnce dari cache/kutipan.", false)
+                var downloaded = if (event.quotedMediaId.isNotBlank()) {
+                    backend.downloadCachedMedia(event.quotedMediaId, tmpFile)
+                } else {
+                    false
+                }
+                if (!downloaded && event.quotedMessageId.isNotBlank()) {
+                    val dl = backend.downloadViewOnceById(event.quotedMessageId, tmpFile)
+                    downloaded = dl.ok
+                    if (dl.ok && dl.mimeType.isNotBlank()) {
+                        mime = dl.mimeType
+                        ext = when {
+                            mime.contains("mp4", true) -> "mp4"
+                            mime.contains("ogg", true) || mime.contains("opus", true) -> "ogg"
+                            mime.contains("webp", true) -> "webp"
+                            mime.contains("png", true) -> "png"
+                            else -> "jpg"
+                        }
+                    }
+                }
+                if (!downloaded || !tmpFile.exists() || tmpFile.length() == 0L) {
+                    val detail = event.reason.ifBlank {
+                        "Media ViewOnce belum tersedia di cache backend (server WA mengirim <unavailable type='view_once'/>). Pastikan profil Safari/Chrome & watch ON."
+                    }
+                    return Triple(false, detail, false)
                 }
                 val target = when {
                     settings.viewOnceTargetJid.equals("chat", ignoreCase = true) -> event.chatJid
@@ -543,23 +691,26 @@ class CommandRouter(
                         backend.resolveSelfJid().ifBlank { "self" }
                     else -> settings.viewOnceTargetJid
                 }
+                val wibTime = WibTime.formatDateTime(event.timestamp)
                 val caption = buildString {
                     append("[PEEK VIEWONCE]\n")
                     append("Chat: ${event.sourceLabel.ifBlank { event.chatJid }}\n")
-                    append("Tipe: ${event.quotedMessageType.ifBlank { "MEDIA" }}")
+                    append("Tipe: ${event.quotedMessageType.ifBlank { "MEDIA" }}\n")
+                    append("Waktu: $wibTime")
                     if (event.quotedText.isNotBlank()) append("\nCaption: ${event.quotedText}")
                 }
+                val sameChat = target == event.chatJid ||
+                    (target.substringBefore("@").isNotBlank() && target.substringBefore("@") == event.chatJid.substringBefore("@"))
                 val res = backend.sendMediaFile(
                     chatJid = target,
                     file = tmpFile,
                     mimeType = mime,
                     caption = caption,
                     fileName = "peek_viewonce.$ext",
-                    quotedId = if (target == event.chatJid) event.messageId else null
+                    quotedId = if (sameChat) event.messageId else null
                 )
                 return if (res.ok) {
-                    val alreadyInSameChat = target == event.chatJid
-                    Triple(true, "Media ViewOnce berhasil di-peek dan dikirim ke ${if (alreadyInSameChat) "chat ini" else "WA tertaut ($target)"}.", alreadyInSameChat)
+                    Triple(true, "Media ViewOnce berhasil di-peek ($wibTime) dan dikirim ke ${if (sameChat) "chat ini" else "WA tertaut ($target)"}.", sameChat)
                 } else {
                     Triple(false, "Gagal mengirim hasil peek: ${res.message}", false)
                 }
@@ -568,26 +719,20 @@ class CommandRouter(
             }
         }
 
-        if (event.quotedMessageId.isNotBlank() && event.quotedMediaId.isBlank()) {
-            return Triple(
-                false,
-                "Pesan yang di-reply tidak memuat media terdekripsi (server WA mengirim <unavailable type='view_once'/> pada sesi tertaut). Pastikan watch ON sebelum ViewOnce masuk.",
-                false
-            )
-        }
-
         val records = repo.viewOnceFlow.first()
         val latest = records.firstOrNull()
         val destLabel = if (settings.viewOnceTargetJid.equals("chat", true)) "Chat Asal" else "Owner DM (Self)"
         val msg = buildString {
             append("*PEEK / VIEWONCE STATUS*\n")
+            append("Waktu: ${WibTime.formatDateTime()}\n")
             append("Auto-Peek: ${onOff(settings.autoPeekViewOnce)} | Watch Cache: ${onOff(settings.viewOnceSaveMedia)}\n")
             append("Destinasi: $destLabel\n")
             append("Tercatat: ${records.size} event\n")
             if (latest != null) {
-                append("Terakhir: [${latest.mediaType}] ${latest.senderName} (${latest.status})\n${latest.note}\n")
+                val cacheTag = if (!latest.localPath.isNullOrBlank()) " • Cache OK" else ""
+                append("Terakhir (${WibTime.formatDateTime(latest.timestamp)}): [${latest.mediaType}] ${latest.senderName} (${latest.status}$cacheTag)\n${latest.note}\n")
             }
-            append("\nPerintah: reply ViewOnce dg ${settings.prefix}peek, atau ${settings.prefix}peek auto on|off, ${settings.prefix}peek dest owner|chat, ${settings.prefix}peek watch on|off")
+            append("\nPerintah: reply ViewOnce dg ${settings.prefix}peek, ${settings.prefix}peek last (ambil dari cache backend), ${settings.prefix}peek auto on|off, ${settings.prefix}peek dest owner|chat, ${settings.prefix}peek watch on|off")
         }
         return Triple(true, msg, false)
     }

@@ -29,6 +29,7 @@ import com.example.R
 import com.example.data.model.BackendMode
 import com.example.data.model.ConnectionStatus
 import com.example.data.model.EmbeddedProcessStatus
+import com.example.data.model.WibTime
 import com.example.security.SecurityUtils
 import com.example.ui.NexusViewModel
 import com.example.ui.components.*
@@ -97,6 +98,13 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
                                 "JID: $connectedJid",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if (session.lastConnectedAt > 0L) {
+                            Text(
+                                "Terakhir terhubung: ${WibTime.formatDateTime(session.lastConnectedAt)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -223,26 +231,43 @@ fun ConnectionScreen(viewModel: NexusViewModel) {
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                Text("Profil Companion WhatsApp", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Profil Companion WhatsApp (Sesi Tertaut)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
-                        selected = settings.companionProfile != "ANDROID",
-                        onClick = { viewModel.setCompanionProfile("CHROME") },
-                        label = { Text("Chrome Web (Stabil)") },
-                        leadingIcon = { Icon(Icons.Outlined.LaptopChromebook, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        modifier = Modifier.weight(1f).testTag("profile_chrome_chip")
+                        selected = settings.companionProfile == "SAFARI_MACOS",
+                        onClick = { viewModel.setCompanionProfile("SAFARI_MACOS") },
+                        label = { Text("Safari (macOS) ★") },
+                        leadingIcon = { Icon(Icons.Outlined.LaptopMac, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("profile_safari_macos_chip")
+                    )
+                    FilterChip(
+                        selected = settings.companionProfile == "CHROME_ANDROID",
+                        onClick = { viewModel.setCompanionProfile("CHROME_ANDROID") },
+                        label = { Text("Chrome (Android)") },
+                        leadingIcon = { Icon(Icons.Outlined.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("profile_chrome_android_chip")
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = settings.companionProfile == "WINDOWS",
+                        onClick = { viewModel.setCompanionProfile("WINDOWS") },
+                        label = { Text("Windows Desktop") },
+                        leadingIcon = { Icon(Icons.Outlined.DesktopWindows, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("profile_windows_chip")
                     )
                     FilterChip(
                         selected = settings.companionProfile == "ANDROID",
                         onClick = { viewModel.setCompanionProfile("ANDROID") },
-                        label = { Text("Android (ViewOnce)") },
-                        leadingIcon = { Icon(Icons.Outlined.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        modifier = Modifier.weight(1f).testTag("profile_android_chip")
+                        label = { Text("Android Native") },
+                        leadingIcon = { Icon(Icons.Outlined.PhonelinkSetup, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("profile_android_chip")
                     )
                 }
                 Text(
-                    "Jika ViewOnce terbaca <unavailable type='view_once'/>, pilih Android (ViewOnce), tekan Reset Sesi, lalu pairing ulang.",
+                    "Rekomendasi ViewOnce / Anti-Edit (gaya Al-Jin): pilih Safari (macOS) atau Chrome (Android), tekan Reset Sesi, lalu pairing ulang.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 4.dp)

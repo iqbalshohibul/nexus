@@ -67,9 +67,9 @@ class WhatsAppBackendClient(
     private val repo: NexusRepository
 ) {
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
-        .writeTimeout(40, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
@@ -486,6 +486,65 @@ class WhatsAppBackendClient(
         }
     }
 
+    data class CachedViewOnceDownload(
+        val ok: Boolean,
+        val mediaId: String = "",
+        val mimeType: String = "",
+        val error: String = ""
+    )
+
+    suspend fun downloadViewOnceById(idOrMessageId: String, destFile: File): CachedViewOnceDownload = withContext(Dispatchers.IO) {
+        val clean = idOrMessageId.trim()
+        if (clean.isBlank()) return@withContext CachedViewOnceDownload(false, error = "ID kosong")
+        val baseUrl = resolveActiveBaseUrl()
+        if (!SecurityUtils.isValidBackendUrl(baseUrl).first) {
+            return@withContext CachedViewOnceDownload(false, error = "Backend URL tidak valid")
+        }
+        val req = authorizedRequestBuilder("$baseUrl/api/v1/viewonce/media/$clean").get().build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val err = parseErrorMessage(resp.body?.string().orEmpty(), "HTTP ${resp.code}")
+                    return@withContext CachedViewOnceDownload(false, error = err)
+                }
+                val body = resp.body ?: return@withContext CachedViewOnceDownload(false, error = "Body kosong")
+                val mime = resp.header("Content-Type").orEmpty().substringBefore(';').trim()
+                val mediaId = resp.header("X-Media-Id").orEmpty().ifBlank { clean }
+                destFile.parentFile?.mkdirs()
+                body.byteStream().use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        input.copyTo(output, bufferSize = 16 * 1024)
+                    }
+                }
+                val ok = destFile.exists() && destFile.length() > 0L
+                CachedViewOnceDownload(ok = ok, mediaId = mediaId, mimeType = mime)
+            }
+        } catch (e: Exception) {
+            repo.log("ERROR", "ViewOnceCache", "Gagal mengunduh ViewOnce cache $clean: ${e.message}")
+            CachedViewOnceDownload(false, error = e.message ?: "Error jaringan")
+        }
+    }
+
+    suspend fun fetchLatestViewOnceMetadata(): BackendResult = withContext(Dispatchers.IO) {
+        val baseUrl = resolveActiveBaseUrl()
+        if (!SecurityUtils.isValidBackendUrl(baseUrl).first) {
+            return@withContext BackendResult(false, "Backend URL belum diatur.")
+        }
+        val req = authorizedRequestBuilder("$baseUrl/api/v1/viewonce/latest").get().build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext BackendResult(false, parseErrorMessage(raw, "HTTP ${resp.code}"))
+                }
+                val json = if (raw.startsWith("{")) JSONObject(raw) else null
+                BackendResult(true, "OK", json)
+            }
+        } catch (e: Exception) {
+            BackendResult(false, e.message ?: "Gagal membaca cache ViewOnce")
+        }
+    }
+
     suspend fun performGroupAction(action: String, groupJid: String, targets: List<String>, value: String = ""): BackendResult =
         postBackendJson("/api/v1/group/action", JSONObject().apply {
             put("action", action)
@@ -533,6 +592,8 @@ class WhatsAppBackendClient(
             put("antiDeleteGroup", s.antiDeleteGroup)
             put("antiDeleteSaveMedia", s.antiDeleteSaveMedia)
             put("antiDeleteTargetJid", s.antiDeleteTargetJid)
+            put("antiEditEnabled", s.antiEditEnabled)
+            put("antiEditTargetJid", s.antiEditTargetJid)
             put("viewOnceEnabled", s.viewOnceEnabled)
             put("autoPeekViewOnce", s.autoPeekViewOnce)
             put("viewOnceNotify", s.viewOnceNotify)

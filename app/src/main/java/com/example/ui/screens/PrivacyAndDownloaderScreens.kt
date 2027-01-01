@@ -10,24 +10,29 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.example.data.model.WibTime
 import com.example.ui.NexusViewModel
 import com.example.ui.components.*
-import java.text.SimpleDateFormat
-import java.util.*
+import java.io.File
 import kotlin.math.roundToInt
 
 @Composable
 fun AntiDeleteSettingsScreen(viewModel: NexusViewModel) {
     val s by viewModel.settings.collectAsState()
     val deleted by viewModel.deletedMessages.collectAsState()
+    val edited by viewModel.editedMessages.collectAsState()
     val filters by viewModel.antiDeleteFilters.collectAsState()
 
     var targetJid by remember(s.antiDeleteTargetJid) { mutableStateOf(s.antiDeleteTargetJid) }
+    var editTargetJid by remember(s.antiEditTargetJid) { mutableStateOf(s.antiEditTargetJid) }
     var filterJid by remember { mutableStateOf("") }
     var filterName by remember { mutableStateOf("") }
-    val fmt = remember { SimpleDateFormat("dd MMM HH:mm:ss", Locale.getDefault()) }
+    var selectedTab by remember { mutableIntStateOf(0) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -37,11 +42,12 @@ fun AntiDeleteSettingsScreen(viewModel: NexusViewModel) {
         item {
             NexusCard {
                 SectionHeader(
-                    "Anti-Delete / Ghost Mode",
-                    "Riwayat persisten SQLite (24 jam / maks. 1500 pesan & 160 MB media) lengkap dengan metadata sumber: Status WA (Story), Grup, atau Chat Pribadi."
+                    "Anti-Delete & Anti-Edit (WIB)",
+                    "Riwayat persisten SQLite (24 jam / maks. 1500 pesan & 160 MB media) lengkap dengan sumber (Status WA, Grup, Chat Pribadi) dan waktu WIB."
                 )
                 Spacer(Modifier.height(8.dp))
                 SwitchSettingRow("Anti-Delete ON/OFF", "Aktifkan deteksi revoke & hapus pesan", s.antiDeleteEnabled, { viewModel.updateSetting("antiDeleteEnabled", it) }, Icons.Outlined.History, "antidelete_master_switch")
+                SwitchSettingRow("Anti-Edit ON/OFF", "Catat teks asli & laporkan setiap pengeditan pesan", s.antiEditEnabled, { viewModel.updateSetting("antiEditEnabled", it) }, Icons.Outlined.EditNote, "antiedit_master_switch")
                 SwitchSettingRow("Simpan Pesan Pribadi", "Pantau chat 1-on-1", s.antiDeletePrivate, { viewModel.updateSetting("antiDeletePrivate", it) })
                 SwitchSettingRow("Simpan Pesan Grup", "Pantau pesan di grup", s.antiDeleteGroup, { viewModel.updateSetting("antiDeleteGroup", it) })
                 SwitchSettingRow("Simpan Media Tersedia", "Ambil media secara asynchronous bila tersedia", s.antiDeleteSaveMedia, { viewModel.updateSetting("antiDeleteSaveMedia", it) })
@@ -52,7 +58,19 @@ fun AntiDeleteSettingsScreen(viewModel: NexusViewModel) {
                         targetJid = it
                         viewModel.updateSetting("antiDeleteTargetJid", it.trim())
                     },
-                    label = { Text("Tujuan Notifikasi (Kosong = WA Tertaut Sendiri)") },
+                    label = { Text("Tujuan Anti-Delete (Kosong = WA Tertaut Sendiri)") },
+                    placeholder = { Text("6281234567890@s.whatsapp.net") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = editTargetJid,
+                    onValueChange = {
+                        editTargetJid = it
+                        viewModel.updateSetting("antiEditTargetJid", it.trim())
+                    },
+                    label = { Text("Tujuan Anti-Edit (Kosong = sama dg Anti-Delete/Self)") },
                     placeholder = { Text("6281234567890@s.whatsapp.net") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -97,40 +115,83 @@ fun AntiDeleteSettingsScreen(viewModel: NexusViewModel) {
         }
 
         item {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                SectionHeader("Pesan Terhapus Tercatat (${deleted.size})")
-                if (deleted.isNotEmpty()) {
-                    TextButton(onClick = { viewModel.clearDeletedMessages() }) { Text("Bersihkan") }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    SectionHeader("Riwayat Tercatat (WIB)")
+                    if (deleted.isNotEmpty() || edited.isNotEmpty()) {
+                        TextButton(onClick = { viewModel.clearDeletedMessages() }) { Text("Bersihkan") }
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        label = { Text("Terhapus (${deleted.size})") },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("tab_deleted_messages")
+                    )
+                    FilterChip(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        label = { Text("Diedit (${edited.size})") },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("tab_edited_messages")
+                    )
                 }
             }
         }
 
-        if (deleted.isEmpty()) {
-            item {
-                NexusCard {
-                    EmptyStateView(
-                        Icons.Outlined.DeleteSweep,
-                        "Belum ada pesan terhapus",
-                        "Saat terhubung ke backend WhatsApp, pesan yang dihapus pengirim akan tercatat dan dikirim ke WA tertaut Anda."
-                    )
+        if (selectedTab == 0) {
+            if (deleted.isEmpty()) {
+                item {
+                    NexusCard {
+                        EmptyStateView(
+                            Icons.Outlined.DeleteSweep,
+                            "Belum ada pesan terhapus",
+                            "Saat terhubung ke backend WhatsApp, pesan atau status WA yang dihapus pengirim akan tercatat dengan waktu WIB dan dikirim ke WA tertaut Anda."
+                        )
+                    }
+                }
+            } else {
+                items(deleted, key = { "del_${it.messageId}" }) { msg ->
+                    NexusCard {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("${msg.senderName} • ${msg.messageType}", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
+                            Text(msg.deletedAt?.let { WibTime.formatDateTime(it) } ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (msg.textContent.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(msg.textContent, style = MaterialTheme.typography.bodyMedium)
+                        }
+                        if (msg.caption.isNotBlank()) {
+                            Text("Caption: ${msg.caption}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (msg.messageType != "TEXT" && !msg.mediaAvailable) {
+                            Text("Media tidak tersedia / sudah tidak dapat diambil.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                        }
+                    }
                 }
             }
         } else {
-            items(deleted, key = { it.messageId }) { msg ->
-                NexusCard {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("${msg.senderName} • ${msg.messageType}", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.error)
-                        Text(msg.deletedAt?.let { fmt.format(Date(it)) } ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (edited.isEmpty()) {
+                item {
+                    NexusCard {
+                        EmptyStateView(
+                            Icons.Outlined.EditNote,
+                            "Belum ada pesan diedit",
+                            "Saat kontak mengedit pesan, versi asli dan perubahan terbarunya akan tercatat otomatis lengkap dengan waktu WIB."
+                        )
                     }
-                    if (msg.textContent.isNotBlank()) {
+                }
+            } else {
+                items(edited, key = { "edit_${it.messageId}" }) { msg ->
+                    NexusCard {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("${msg.senderName} • ${msg.messageType}", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+                            Text(msg.editedAt?.let { WibTime.formatDateTime(it) } ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                         Spacer(Modifier.height(4.dp))
-                        Text(msg.textContent, style = MaterialTheme.typography.bodyMedium)
-                    }
-                    if (msg.caption.isNotBlank()) {
-                        Text("Caption: ${msg.caption}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (msg.messageType != "TEXT" && !msg.mediaAvailable) {
-                        Text("Media tidak tersedia / sudah tidak dapat diambil.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                        Text("Asli: ${msg.textContent.ifBlank { msg.caption }.ifBlank { "(tidak ada di cache)" }}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(2.dp))
+                        Text("Baru: ${msg.editedText.ifBlank { "(kosong)" }}", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
             }
@@ -144,6 +205,7 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
     val s by viewModel.settings.collectAsState()
     val records by viewModel.viewOnceRecords.collectAsState()
     val selfJid by viewModel.selfJid.collectAsState()
+    val voContext = LocalContext.current
     var targetJid by remember(s.viewOnceTargetJid) { mutableStateOf(s.viewOnceTargetJid) }
 
     LazyColumn(
@@ -226,10 +288,73 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
             }
         } else {
             items(records, key = { it.messageId }) { rec ->
+                val cachedFile = rec.localPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                val canPreviewImage = cachedFile != null && (rec.mediaType.equals("IMAGE", true) || rec.mediaType.equals("STICKER", true) || rec.mimeType.startsWith("image/", true))
                 NexusCard {
-                    Text("${rec.senderName} • ${rec.mediaType} (${rec.status})", style = MaterialTheme.typography.titleSmall)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("${rec.senderName} • ${rec.mediaType} (${rec.status})", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        Text(WibTime.formatDateTime(rec.timestamp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     Spacer(Modifier.height(4.dp))
                     Text(rec.note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (cachedFile != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Cache lokal siap: ${formatBytes(cachedFile.length())} • ${rec.mimeType.ifBlank { rec.mediaType }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (canPreviewImage) {
+                            Spacer(Modifier.height(8.dp))
+                            AsyncImage(
+                                model = cachedFile,
+                                contentDescription = "Pratinjau media ViewOnce dari ${rec.senderName}",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(170.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { viewModel.fetchViewOnceFromBackendCache(rec) },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("vo_fetch_${rec.messageId.take(12)}")
+                        ) {
+                            Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (cachedFile != null) "Refresh" else "Ambil Cache", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = { viewModel.sendViewOnceToWhatsApp(rec, "self") },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("vo_send_${rec.messageId.take(12)}")
+                        ) {
+                            Icon(Icons.Outlined.SendToMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Kirim WA", maxLines = 1)
+                        }
+                        if (cachedFile != null) {
+                            IconButton(
+                                onClick = {
+                                    val shareMime = rec.mimeType.ifBlank {
+                                        when (rec.mediaType.uppercase()) {
+                                            "VIDEO" -> "video/mp4"
+                                            "AUDIO" -> "audio/ogg"
+                                            else -> "image/jpeg"
+                                        }
+                                    }
+                                    viewModel.shareMediaFile(voContext, cachedFile.absolutePath, shareMime)
+                                },
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("vo_share_${rec.messageId.take(12)}")
+                            ) {
+                                Icon(Icons.Outlined.Share, contentDescription = "Bagikan / Simpan media ViewOnce")
+                            }
+                        }
+                    }
                 }
             }
         }

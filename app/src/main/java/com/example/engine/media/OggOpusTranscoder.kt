@@ -8,6 +8,8 @@ import android.media.MediaMuxer
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import io.github.jaredmdobson.concentus.OpusApplication
+import io.github.jaredmdobson.concentus.OpusEncoder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -448,7 +450,7 @@ object OggOpusTranscoder {
                 }
             }
 
-            // Full decode -> 48kHz mono PCM (A/V aligned) -> Opus MediaCodec -> RFC 7845 OggOpusWriter
+            // Full decode -> 48kHz mono PCM (A/V aligned) -> MediaCodec/Concentus Opus -> RFC 7845 OggOpusWriter
             val pcm48kMono = decodeTrackTo48kMonoPcm(inputFile, trackIndex, trackFormat, trackMime, clampedMaxMs)
             if (pcm48kMono != null && pcm48kMono.isNotEmpty()) {
                 var currentBitrate = targetBitrate
@@ -468,7 +470,6 @@ object OggOpusTranscoder {
                             oggBytes = candidate
                             validDurMs = max(effectiveDurMs, check.durationMs).coerceAtMost(clampedMaxMs)
                             if (candidate.size <= audioBudgetBytes || attempt == 1) break
-                            // Step down bitrate if slightly over audio budget
                             currentBitrate = ((currentBitrate * audioBudgetBytes) / candidate.size.toDouble() * 0.90)
                                 .toInt()
                                 .coerceIn(10_000, currentBitrate - 1000)
@@ -524,6 +525,11 @@ object OggOpusTranscoder {
             } else {
                 1
             }
+            var pcmEncoding = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && trackFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                trackFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
 
             val monoAccumulator = ShortArrayBuilder(initialCapacity = (maxDurationMs.toInt() * 48).coerceIn(48_000, 6_000_000))
             val info = MediaCodec.BufferInfo()
@@ -563,6 +569,9 @@ object OggOpusTranscoder {
                         if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             srcChannels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                         }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmEncoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
                     }
                     outIdx >= 0 -> {
                         idleLoops = 0
@@ -579,21 +588,43 @@ object OggOpusTranscoder {
                             }
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
-                            val sb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                            val sampleCount = sb.remaining()
-                            val frameCount = sampleCount / max(1, srcChannels)
-                            val temp = ShortArray(sampleCount)
-                            sb.get(temp)
-                            for (f in 0 until frameCount) {
-                                if (srcChannels == 1) {
-                                    monoAccumulator.add(temp[f])
-                                } else {
-                                    var sum = 0
-                                    val base = f * srcChannels
-                                    for (c in 0 until srcChannels) {
-                                        sum += temp[base + c].toInt()
+                            val safeChannels = max(1, srcChannels)
+                            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                                val fb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                                val sampleCount = fb.remaining()
+                                val frameCount = sampleCount / safeChannels
+                                val temp = FloatArray(sampleCount)
+                                fb.get(temp)
+                                for (f in 0 until frameCount) {
+                                    val monoFloat = if (safeChannels == 1) {
+                                        temp[f]
+                                    } else {
+                                        var sum = 0f
+                                        val base = f * safeChannels
+                                        for (c in 0 until safeChannels) sum += temp[base + c]
+                                        sum / safeChannels
                                     }
-                                    monoAccumulator.add((sum / srcChannels).toShort())
+                                    val scaled = (monoFloat.coerceIn(-1f, 1f) * 32767f).roundToInt()
+                                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                    monoAccumulator.add(scaled.toShort())
+                                }
+                            } else {
+                                val sb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                                val sampleCount = sb.remaining()
+                                val frameCount = sampleCount / safeChannels
+                                val temp = ShortArray(sampleCount)
+                                sb.get(temp)
+                                for (f in 0 until frameCount) {
+                                    if (safeChannels == 1) {
+                                        monoAccumulator.add(temp[f])
+                                    } else {
+                                        var sum = 0
+                                        val base = f * safeChannels
+                                        for (c in 0 until safeChannels) {
+                                            sum += temp[base + c].toInt()
+                                        }
+                                        monoAccumulator.add((sum / safeChannels).toShort())
+                                    }
                                 }
                             }
                         }
@@ -640,15 +671,17 @@ object OggOpusTranscoder {
     }
 
     private fun encodePcm48kMonoToOpus(pcm: ShortArray, bitrateBps: Int): EncodedOpusOutput {
+        val hw = encodePcm48kMonoWithMediaCodec(pcm, bitrateBps)
+        if (hw.packets.isNotEmpty()) return hw
+        return encodePcm48kMonoWithConcentus(pcm, bitrateBps)
+    }
+
+    private fun encodePcm48kMonoWithMediaCodec(pcm: ShortArray, bitrateBps: Int): EncodedOpusOutput {
         var encoder: MediaCodec? = null
         try {
             encoder = createOpusEncoder() ?: return EncodedOpusOutput(emptyList(), 312)
             val format = MediaFormat.createAudioFormat("audio/opus", 48_000, 1).apply {
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps.coerceIn(10_000, 64_000))
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16 * 1024)
-                }
-                setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
             }
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoder.start()
@@ -680,13 +713,14 @@ object OggOpusTranscoder {
                                 inputDone = true
                             } else {
                                 val remaining = pcm.size - cursor
-                                val take = min(samplesPerChunk, remaining)
-                                val sendSamples = if (inBuf.remaining() / 2 >= samplesPerChunk) samplesPerChunk else take
+                                val capSamples = (inBuf.remaining() / 2).coerceAtLeast(1)
+                                val sendSamples = min(samplesPerChunk, capSamples)
+                                val take = min(sendSamples, remaining)
                                 inBuf.order(ByteOrder.LITTLE_ENDIAN)
                                 for (i in 0 until take) {
                                     inBuf.putShort(pcm[cursor + i])
                                 }
-                                // Pad trailing partial frame with silence up to 20ms (960 samples) so ending is never clipped
+                                // Pad trailing partial frame up to chunk size without overflowing ByteBuffer
                                 for (p in take until sendSamples) {
                                     inBuf.putShort(0)
                                 }
@@ -722,7 +756,6 @@ object OggOpusTranscoder {
                             outBuf.limit(info.offset + info.size)
                             val bytes = ByteArray(info.size)
                             outBuf.get(bytes)
-                            // Guard against leaked OpusHead CSD packets
                             val looksLikeHeader = bytes.size >= 8 && String(bytes, 0, 8, Charsets.US_ASCII) == "OpusHead"
                             if (!looksLikeHeader) {
                                 val exactSamples = OggOpusWriter.parseOpusPacketSamplesAt48k(bytes)
@@ -746,6 +779,57 @@ object OggOpusTranscoder {
             try { encoder?.stop() } catch (_: Exception) {}
             try { encoder?.release() } catch (_: Exception) {}
         }
+    }
+
+    /**
+     * Pure-Java Concentus Opus fallback encoder (guaranteed 48 kHz mono Ogg/Opus even on
+     * devices whose MediaCodec refuses audio/opus or mono PCM buffers).
+     */
+    private fun encodePcm48kMonoWithConcentus(pcm: ShortArray, bitrateBps: Int): EncodedOpusOutput {
+        if (pcm.isEmpty()) return EncodedOpusOutput(emptyList(), 312)
+        return try {
+            val encoder = OpusEncoder(48_000, 1, OpusApplication.OPUS_APPLICATION_AUDIO).apply {
+                setBitrate(bitrateBps.coerceIn(10_000, 64_000))
+                setComplexity(5)
+            }
+            val frameSize = 960 // 20 ms at 48 kHz
+            val frameBuf = ShortArray(frameSize)
+            val outBuf = ByteArray(1276)
+            val packets = mutableListOf<OggOpusWriter.OpusPacket>()
+            var cursor = 0
+            while (cursor < pcm.size) {
+                val take = min(frameSize, pcm.size - cursor)
+                System.arraycopy(pcm, cursor, frameBuf, 0, take)
+                if (take < frameSize) {
+                    java.util.Arrays.fill(frameBuf, take, frameSize, 0.toShort())
+                }
+                val len = encoder.encode(frameBuf, 0, frameSize, outBuf, 0, outBuf.size)
+                if (len > 0) {
+                    val pktBytes = outBuf.copyOf(len)
+                    val exactSamples = OggOpusWriter.parseOpusPacketSamplesAt48k(pktBytes)
+                    packets.add(OggOpusWriter.OpusPacket(bytes = pktBytes, samplesAt48k = exactSamples))
+                }
+                cursor += take
+            }
+            val preSkip = encoder.lookahead.coerceIn(120, 4000)
+            EncodedOpusOutput(packets, preSkip)
+        } catch (_: Exception) {
+            EncodedOpusOutput(emptyList(), 312)
+        }
+    }
+
+    /**
+     * Pure-JVM helper encoding 48 kHz mono PCM directly into a validated RFC 7845 Ogg/Opus byte array.
+     */
+    fun encodePcmWithConcentus(pcm: ShortArray, bitrateBps: Int = 24_000): ByteArray {
+        val encoded = encodePcm48kMonoWithConcentus(pcm, bitrateBps)
+        if (encoded.packets.isEmpty()) return ByteArray(0)
+        return OggOpusWriter.muxOpusPackets(
+            packets = encoded.packets,
+            inputSampleRateHz = 48_000,
+            channels = 1,
+            preSkip = encoded.preSkip
+        )
     }
 
     private fun resampleLinear(input: ShortArray, srcRate: Int, dstRate: Int): ShortArray {

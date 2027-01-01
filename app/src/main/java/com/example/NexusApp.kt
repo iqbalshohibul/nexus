@@ -30,7 +30,7 @@ class AppContainer(app: Application) {
     val backendClient = WhatsAppBackendClient(repository)
     val dispatcher = EventDispatcher(repository) { mediaEngine.getCacheSizeBytes() }
     val antiDeleteEngine = AntiDeleteEngine(repository, backendClient)
-    val viewOnceEngine = ViewOnceEngine(repository, backendClient)
+    val viewOnceEngine = ViewOnceEngine(app, repository, backendClient)
     val downloaderEngine = DownloaderEngine(repository, mediaEngine, backendClient)
     val groupEngine = GroupManagementEngine(repository, backendClient)
     val aiEngine = AiEngine(repository)
@@ -93,22 +93,47 @@ class AppContainer(app: Application) {
 
             // Route real incoming WebSocket events into the bounded EventDispatcher
             backendClient.events.collect { event ->
-                val lane = if (event.messageType in setOf("IMAGE", "VIDEO", "AUDIO", "STICKER") || event.type == "view_once") {
-                    JobLane.MEDIA
-                } else {
-                    JobLane.COMMAND
-                }
+                val rawCmdText = event.text.ifBlank { event.caption }.trim()
+                val currentSettings = repository.getSettings()
+                val cmdTrigger = if (rawCmdText.startsWith(currentSettings.prefix)) {
+                    rawCmdText.removePrefix(currentSettings.prefix).trim().split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().lowercase()
+                } else ""
+                val isMediaCmd = cmdTrigger in setOf("s", "stiker", "sticker", "stickers", "scrop", "circle", "meme", "toimg", "tovideo", "tovid", "ttp", "attp", "peek")
+                val mediaTypes = setOf("IMAGE", "VIDEO", "AUDIO", "STICKER")
+                val isMediaJob = event.type == "view_once" ||
+                    event.messageType in mediaTypes ||
+                    event.quotedMediaId.isNotBlank() ||
+                    event.quotedMessageType in mediaTypes ||
+                    isMediaCmd
+
+                val lane = if (isMediaJob) JobLane.MEDIA else JobLane.COMMAND
+                val jobTimeoutMs = if (lane == JobLane.MEDIA) 240_000L else 30_000L
                 dispatcher.enqueue(
                     DispatchedJob(
                         dedupKey = event.messageId.takeIf { it.isNotBlank() }?.let { "${event.type}:$it" },
                         lane = lane,
                         jobType = event.type.uppercase(),
                         title = "${event.type} ${event.messageType}",
-                        timeoutMs = if (lane == JobLane.MEDIA) 60_000L else 20_000L,
+                        timeoutMs = jobTimeoutMs,
                         maxRetries = if (lane == JobLane.MEDIA) 1 else 0
                     ) {
-                        val res = commandRouter.handleIncomingEvent(event)
-                        res?.replyText ?: "OK"
+                        try {
+                            kotlinx.coroutines.withTimeout(jobTimeoutMs - 2_000L) {
+                                val res = commandRouter.handleIncomingEvent(event)
+                                res?.replyText ?: "OK"
+                            }
+                        } catch (t: kotlinx.coroutines.TimeoutCancellationException) {
+                            if (event.chatJid.isNotBlank() && event.chatJid != "local_console" && event.messageId.isNotBlank()) {
+                                val reactSender = if (event.isFromMe) "" else event.senderJid
+                                backendClient.sendTextMessage(
+                                    event.chatJid,
+                                    "Proses melebihi batas waktu (${jobTimeoutMs / 1000} detik). Coba video lebih pendek atau preset lebih ringan.",
+                                    event.messageId
+                                )
+                                backendClient.reactToMessage(event.chatJid, reactSender, event.messageId, "❌", typing = false)
+                            }
+                            throw t
+                        }
                     }
                 )
             }

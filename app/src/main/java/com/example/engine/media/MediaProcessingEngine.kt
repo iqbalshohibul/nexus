@@ -384,8 +384,8 @@ class MediaProcessingEngine(private val context: Context) {
     )
 
     /**
-     * Extracts audio from any video/audio file and transcodes it into WhatsApp-native
-     * `audio/ogg; codecs=opus` via [OggOpusTranscoder] with adaptive bitrate fitting [audioBudgetBytes].
+     * Extracts audio from any video/audio file and transcodes it exclusively into WhatsApp-native
+     * `audio/ogg; codecs=opus` via [OggOpusTranscoder] with Concentus fallback.
      */
     suspend fun extractAudioTrack(
         inputFile: File,
@@ -402,93 +402,14 @@ class MediaProcessingEngine(private val context: Context) {
         if (oggRes != null && oggRes.file.exists() && oggRes.sizeBytes > 0L) {
             return@withContext ExtractedAudio(
                 file = oggRes.file,
-                mimeType = oggRes.mimeType,
+                mimeType = "audio/ogg; codecs=opus",
                 sizeBytes = oggRes.sizeBytes,
-                isPtt = true,
+                isPtt = false,
                 durationSeconds = oggRes.durationSeconds,
                 isOggOpus = true
             )
         }
         oggTarget.delete()
-
-        val extractor = MediaExtractor()
-        var muxer: MediaMuxer? = null
-        var muxerStarted = false
-        var outFile: File? = null
-        try {
-            extractor.setDataSource(inputFile.absolutePath)
-            var audioTrackIndex = -1
-            var audioFormat: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    audioFormat = fmt
-                    break
-                }
-            }
-            if (audioTrackIndex < 0 || audioFormat == null) return@withContext null
-
-            val durUs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
-                audioFormat.getLong(MediaFormat.KEY_DURATION)
-            } else {
-                maxDurationMs * 1000L
-            }
-            val durSec = kotlin.math.ceil(min(durUs, maxDurationMs * 1000L) / 1_000_000.0).toInt().coerceIn(1, 120)
-
-            outFile = createTempFile("stk_aud", "m4a")
-            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            extractor.selectTrack(audioTrackIndex)
-            val outTrack = muxer.addTrack(audioFormat)
-            muxer.start()
-            muxerStarted = true
-
-            val buffer = java.nio.ByteBuffer.allocate(512 * 1024)
-            val info = android.media.MediaCodec.BufferInfo()
-            val maxUs = max(500_000L, maxDurationMs * 1000L)
-            var wroteSamples = 0
-
-            while (true) {
-                val sampleTrack = extractor.sampleTrackIndex
-                if (sampleTrack < 0) break
-                val sampleTime = extractor.sampleTime
-                if (sampleTime > maxUs) break
-                val size = extractor.readSampleData(buffer, 0)
-                if (size < 0) break
-                info.offset = 0
-                info.size = size
-                info.presentationTimeUs = sampleTime.coerceAtLeast(0L)
-                info.flags = extractor.sampleFlags
-                muxer.writeSampleData(outTrack, buffer, info)
-                wroteSamples++
-                extractor.advance()
-            }
-
-            try { muxer.stop() } catch (_: Exception) {}
-            muxerStarted = false
-
-            if (wroteSamples == 0 || !outFile.exists() || outFile.length() == 0L) {
-                outFile.delete()
-                return@withContext null
-            }
-            ExtractedAudio(
-                file = outFile,
-                mimeType = "audio/mp4",
-                sizeBytes = outFile.length(),
-                isPtt = false,
-                durationSeconds = durSec,
-                isOggOpus = false
-            )
-        } catch (_: Exception) {
-            outFile?.delete()
-            null
-        } finally {
-            try { extractor.release() } catch (_: Exception) {}
-            if (muxerStarted) {
-                try { muxer?.stop() } catch (_: Exception) {}
-            }
-            try { muxer?.release() } catch (_: Exception) {}
-        }
+        null
     }
 }

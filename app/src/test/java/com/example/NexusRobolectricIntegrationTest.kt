@@ -50,7 +50,7 @@ class NexusRobolectricIntegrationTest {
             dispatcher = dispatcher,
             backend = backend,
             antiDelete = antiDelete,
-            viewOnce = ViewOnceEngine(repo, backend),
+            viewOnce = ViewOnceEngine(context, repo, backend),
             stickerEngine = sticker,
             mediaEngine = media,
             downloader = DownloaderEngine(repo, media, backend),
@@ -156,7 +156,7 @@ class NexusRobolectricIntegrationTest {
 
     @Test
     fun viewOnceEngine_honorsAutoPeekToggle() = runTest {
-        val engine = ViewOnceEngine(repo, backend)
+        val engine = ViewOnceEngine(context, repo, backend)
         val voEvent = IncomingWaEvent(
             type = "view_once",
             messageId = "VO_1",

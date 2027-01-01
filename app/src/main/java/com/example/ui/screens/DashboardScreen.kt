@@ -46,6 +46,7 @@ fun DashboardScreen(
     val cmdOk by viewModel.totalCommandSuccess.collectAsState()
     val cmdErr by viewModel.totalCommandError.collectAsState()
     val deletedCount by viewModel.deletedMessagesCount.collectAsState()
+    val editedCount by viewModel.editedMessagesCount.collectAsState()
 
     val heroPreview = if (LocalInspectionMode.current) painterResource(R.drawable.img_nexus_hero) else null
 
@@ -186,7 +187,7 @@ fun DashboardScreen(
                     value = telemetry.messagesProcessed.toString(),
                     icon = Icons.Outlined.Forum,
                     accent = MaterialTheme.colorScheme.secondary,
-                    subtitle = "Anti-Delete: $deletedCount",
+                    subtitle = "Hapus: $deletedCount • Edit: $editedCount",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -263,10 +264,10 @@ fun DashboardScreen(
                     settings.stickerEnabled
                 ) { onNavigate(BotDestination.STICKER) }
                 QuickModuleRow(
-                    "Anti-Delete (Ghost Mode)",
-                    "Metadata-first capture • $deletedCount pesan terhapus",
+                    "Anti-Delete & Anti-Edit",
+                    "$deletedCount dihapus • $editedCount diedit (WIB)",
                     Icons.Outlined.History,
-                    settings.antiDeleteEnabled
+                    settings.antiDeleteEnabled || settings.antiEditEnabled
                 ) { onNavigate(BotDestination.ANTI_DELETE) }
                 QuickModuleRow(
                     "ViewOnce Manager",

@@ -46,6 +46,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/send/sticker", s.withAuth(s.handleSendSticker))
 	mux.HandleFunc("POST /api/v1/send/media", s.withAuth(s.handleSendMedia))
 	mux.HandleFunc("GET /api/v1/media/{id}", s.withAuth(s.handleGetCachedMedia))
+	mux.HandleFunc("GET /api/v1/viewonce/media/{id}", s.withAuth(s.handleGetViewOnceCachedMedia))
+	mux.HandleFunc("GET /api/v1/viewonce/latest", s.withAuth(s.handleGetLatestViewOnce))
 	mux.HandleFunc("POST /api/v1/group/action", s.withAuth(s.handleGroupAction))
 	mux.HandleFunc("GET /api/v1/config", s.withAuth(s.handleGetConfig))
 	mux.HandleFunc("POST /api/v1/config", s.withAuth(s.handleUpdateConfig))
@@ -273,6 +275,50 @@ func (s *Server) handleGetCachedMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func (s *Server) handleGetViewOnceCachedMedia(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	mediaID, path, mimeType, fileName, ok := s.wa.GetCachedMediaByMessageID(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Media ViewOnce belum ada di backend cache"})
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Gagal membaca cache media ViewOnce"})
+		return
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("X-Media-Id", mediaID)
+	if fileName != "" {
+		w.Header().Set("X-File-Name", fileName)
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleGetLatestViewOnce(w http.ResponseWriter, r *http.Request) {
+	cm, ok := s.wa.GetLatestCachedViewOnce()
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Belum ada media tersimpan di backend cache"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"messageId":   cm.MessageID,
+		"mediaId":     cm.MediaID,
+		"messageType": cm.MessageType,
+		"mimeType":    cm.MimeType,
+		"senderName":  cm.SenderName,
+		"sourceLabel": cm.SourceLabel,
+		"caption":     cm.Caption,
+		"sizeBytes":   cm.SizeBytes,
+		"timestamp":   cm.Timestamp,
+	})
 }
 
 func (s *Server) handleGroupAction(w http.ResponseWriter, r *http.Request) {

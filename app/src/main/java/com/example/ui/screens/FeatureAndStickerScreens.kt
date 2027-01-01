@@ -51,6 +51,8 @@ fun FeatureSettingsScreen(viewModel: NexusViewModel) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SwitchSettingRow("Anti-Delete / Ghost Mode", "Catat metadata & deteksi revoke pesan", s.antiDeleteEnabled, { viewModel.updateSetting("antiDeleteEnabled", it) }, Icons.Outlined.History, "switch_antidelete")
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SwitchSettingRow("Anti-Edit (Pesan Diedit)", "Simpan pesan asli & laporkan jika pengirim mengedit chat", s.antiEditEnabled, { viewModel.updateSetting("antiEditEnabled", it) }, Icons.Outlined.EditNote, "switch_antiedit")
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SwitchSettingRow("ViewOnce Manager", "Catat metadata & auto-peek ViewOnce secara sah", s.viewOnceEnabled, { viewModel.updateSetting("viewOnceEnabled", it) }, Icons.Outlined.Visibility, "switch_viewonce")
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SwitchSettingRow("Downloader Engine", "Unduh URL media legal & provider backend", s.downloaderEnabled, { viewModel.updateSetting("downloaderEnabled", it) }, Icons.Outlined.Download, "switch_downloader")
@@ -165,7 +167,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
             NexusCard {
                 SectionHeader(
                     "Sound Sticker Lab (WebP + Ogg/Opus)",
-                    "Buat stiker bersuara asli WhatsApp (EXIF sound-sha256 + Ogg/Opus hingga 120 detik / ≤ 1 MB) dari Video atau Foto + File Audio."
+                    "Buat stiker bersuara asli WhatsApp (WebP FPS-adaptif mendekati 1 MB + audio Ogg/Opus hingga 120 detik) dari Video atau Foto + File Audio."
                 )
                 Spacer(Modifier.height(10.dp))
                 SwitchSettingRow(
@@ -511,14 +513,14 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                 }
                 Spacer(Modifier.height(8.dp))
                 SliderSettingRow(
-                    title = "Target Ideal Animated WebP",
+                    title = "Target WebP Mendekati (~1 MB)",
                     valueLabel = "${s.stickerTargetKb} KB",
                     value = s.stickerTargetKb.toFloat(),
                     range = 200f..4096f,
                     onValueChange = { viewModel.updateSetting("stickerTargetKb", it.roundToInt()) }
                 )
                 SliderSettingRow(
-                    title = "Batas Maksimal WebP (Kustom)",
+                    title = "Batas Toleransi WebP (FPS-Adaptif)",
                     valueLabel = "${s.stickerMaxKb} KB",
                     value = s.stickerMaxKb.toFloat(),
                     range = 400f..5120f,
@@ -545,25 +547,10 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
                     range = 20f..100f,
                     onValueChange = { viewModel.updateSetting("stickerWebpQuality", it.roundToInt()) }
                 )
-                if (s.stickerMaxKb > 1024) {
-                    Spacer(Modifier.height(6.dp))
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            "Peringatan kompatibilitas WhatsApp: batas ukuran > 1024 KB (1 MB) dapat ditolak saat dikirim sebagai Sound Sticker.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                }
                 Spacer(Modifier.height(6.dp))
                 SwitchSettingRow(
-                    title = "Sertakan Audio (.ogg / .m4a Pendamping)",
-                    description = "Output utama tetap WebP animasi; audio diekstrak cepat sebagai Voice Note/Audio pendamping",
+                    title = "Sertakan Audio Ogg/Opus",
+                    description = "Output utama tetap WebP animasi; audio video selalu di-encode ke Ogg/Opus (.ogg) untuk Sound Sticker bersuara",
                     checked = s.stickerIncludeAudioOpus,
                     onCheckedChange = { viewModel.updateSetting("stickerIncludeAudioOpus", it) }
                 )

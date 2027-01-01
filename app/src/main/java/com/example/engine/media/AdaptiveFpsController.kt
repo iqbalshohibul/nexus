@@ -30,27 +30,19 @@ object AdaptiveFpsController {
      */
     fun createInitialPlan(
         meta: VideoMetadata,
-        targetKb: Int = 850,
-        maxKb: Int = 1000,
+        targetKb: Int = 950,
+        maxKb: Int = 1024,
         maxDurationSec: Int = 120,
         maxFps: Int = 15,
         initialQuality: Int = 72,
         highQualityMode: Boolean = false,
-        reservedAudioBytes: Long = 0L
+        @Suppress("UNUSED_PARAMETER") reservedAudioBytes: Long = 0L
     ): AdaptiveFpsPlan {
-        val requestedMaxBytes = maxKb.coerceIn(300, 5120).toLong() * 1024L
-        val safeAudio = reservedAudioBytes.coerceAtLeast(0L)
-        val safeMaxBytes = if (requestedMaxBytes <= HARD_MAX_BYTES) {
-            val combinedCeiling = (HARD_MAX_BYTES - safeAudio - EXIF_RESERVE_BYTES).coerceAtLeast(100_000L)
-            if (safeAudio > 0L) {
-                min(requestedMaxBytes, combinedCeiling)
-            } else {
-                min(requestedMaxBytes, HARD_MAX_BYTES - SAFETY_MARGIN_BYTES)
-            }
-        } else {
-            (requestedMaxBytes - safeAudio).coerceAtLeast(150_000L)
-        }
-        val safeTargetBytes = min(targetKb.coerceIn(200, 4096).toLong() * 1024L, (safeMaxBytes * 0.90).toLong())
+        val safeMaxBytes = maxKb.coerceIn(300, 5120).toLong() * 1024L
+        val safeTargetBytes = min(
+            targetKb.coerceIn(200, 4096).toLong() * 1024L,
+            (safeMaxBytes * 0.96).toLong()
+        )
 
         val trimDurationMs = meta.durationMs.coerceIn(500L, maxDurationSec.coerceIn(2, 120) * 1000L)
         val durationSec = trimDurationMs / 1000.0
@@ -62,23 +54,23 @@ object AdaptiveFpsController {
         val complexityFactor = bpp.coerceIn(0.05, 0.25) / 0.08
 
         val startDim = when {
-            highQualityMode && durationSec <= 12.0 -> 512
-            durationSec <= 4.0 -> 512
-            durationSec <= 10.0 -> 384
-            durationSec <= 25.0 -> 320
-            durationSec <= 60.0 -> 256
+            highQualityMode && durationSec <= 15.0 -> 512
+            durationSec <= 6.0 -> 512
+            durationSec <= 14.0 -> 384
+            durationSec <= 30.0 -> 320
+            durationSec <= 65.0 -> 256
             else -> 224
         }
         val aspect = aspectSize(meta.width, meta.height, meta.rotationDegrees, startDim)
         val baseQuality = initialQuality.coerceIn(24, 100)
         val startQuality = when {
             highQualityMode -> max(baseQuality, 76).coerceAtMost(95)
-            durationSec > 75.0 -> min(baseQuality, 44)
-            durationSec > 35.0 -> min(baseQuality, 56)
+            durationSec > 75.0 -> min(baseQuality, 48)
+            durationSec > 35.0 -> min(baseQuality, 60)
             else -> baseQuality
         }
 
-        // Solve initial FPS that keeps estimated size near safeTargetBytes
+        // Solve initial FPS that keeps estimated WebP size close to ~1 MB (safeTargetBytes)
         val rawBudgetPerSec = safeTargetBytes / max(0.5, durationSec)
         val estimatedBytesPerFrameAtStart = estimateFrameBytes(aspect.first, aspect.second, startQuality, complexityFactor)
         val computedFps = (rawBudgetPerSec / max(1.0, estimatedBytesPerFrameAtStart)).roundToInt()
@@ -93,9 +85,8 @@ object AdaptiveFpsController {
         val estimatedTotal = (estimatedBytesPerFrameAtStart * initialFps * durationSec).toLong()
         val rationale = buildString {
             append("Durasi ${"%.1f".format(durationSec)}s, ")
-            append("sumber ${sourceFps.roundToInt()}fps, ")
-            append("audio ${safeAudio / 1024}KB -> ")
-            append("${initialFps}fps @ ${aspect.first}x${aspect.second} Q$startQuality (max WebP ${safeMaxBytes / 1024}KB)")
+            append("sumber ${sourceFps.roundToInt()}fps -> ")
+            append("${initialFps}fps @ ${aspect.first}x${aspect.second} Q$startQuality (target WebP ~${safeTargetBytes / 1024}KB)")
         }
 
         return AdaptiveFpsPlan(
@@ -111,7 +102,8 @@ object AdaptiveFpsController {
     }
 
     /**
-     * Produces a lighter fallback plan when the previous animated WebP encode exceeded [maxBytes].
+     * Produces a lighter fallback plan when the previous animated WebP encode exceeded [maxBytes],
+     * stepping down FPS smoothly first to settle near ~1 MB before dropping dimensions.
      */
     fun stepDownPlan(
         previous: AdaptiveFpsPlan,
@@ -128,15 +120,15 @@ object AdaptiveFpsController {
         var nextQuality = previous.quality
 
         when {
-            nextFps > 4 && (ratio > 1.05 || attempt <= 2) -> {
-                val drop = if (ratio > 1.5) 3 else 1
-                nextFps = max(MIN_SMOOTH_FPS, nextFps - drop)
+            nextFps > 3 -> {
+                val targetFps = max(MIN_SMOOTH_FPS, (nextFps / max(1.08, ratio)).roundToInt())
+                nextFps = if (targetFps < nextFps) targetFps else max(MIN_SMOOTH_FPS, nextFps - 1)
             }
-            DIMENSION_LADDER.indexOfFirst { it < currentDim } != -1 && (attempt <= 5 || nextFps <= 4) -> {
+            DIMENSION_LADDER.indexOfFirst { it < currentDim } != -1 && (attempt <= 5 || nextFps <= 3) -> {
                 nextDim = DIMENSION_LADDER.firstOrNull { it < currentDim } ?: 160
             }
-            nextQuality > 22 -> {
-                nextQuality = max(22, nextQuality - 10)
+            nextQuality > 24 -> {
+                nextQuality = max(24, nextQuality - 10)
             }
             nextFps > MIN_SMOOTH_FPS -> {
                 nextFps = max(MIN_SMOOTH_FPS, nextFps - 1)
@@ -157,7 +149,47 @@ object AdaptiveFpsController {
             targetHeight = aspect.second,
             quality = nextQuality,
             estimatedBytes = max(1L, estimatedNext),
-            rationale = "Retry #$attempt: ${actualBytes / 1024}KB > ${previous.maxBytes / 1024}KB -> ${nextFps}fps @ ${aspect.first}x${aspect.second} Q$nextQuality"
+            rationale = "FPS Adaptif #$attempt: ${actualBytes / 1024}KB -> target ~${previous.maxBytes / 1024}KB @ ${nextFps}fps ${aspect.first}x${aspect.second} Q$nextQuality"
+        )
+    }
+
+    /**
+     * Increases FPS (and optionally quality) when the encoded animated WebP is significantly
+     * smaller than the ~1 MB target while headroom remains.
+     */
+    fun stepUpPlan(
+        previous: AdaptiveFpsPlan,
+        actualBytes: Long,
+        meta: VideoMetadata,
+        targetBytes: Long,
+        maxFpsAllowed: Int
+    ): AdaptiveFpsPlan? {
+        if (actualBytes <= 0L || actualBytes >= (targetBytes * 0.65).toLong()) return null
+        val sourceFps = if (meta.fps in 1f..120f) meta.fps.roundToInt() else 24
+        val fpsCap = min(maxFpsAllowed.coerceIn(1, MAX_ALLOWED_FPS), sourceFps.coerceAtLeast(1))
+        val ratio = targetBytes.toDouble() / actualBytes.toDouble()
+
+        var nextFps = previous.targetFps
+        var nextQuality = previous.quality
+        if (nextFps < fpsCap) {
+            val scaled = (nextFps * min(ratio * 0.88, 2.0)).roundToInt().coerceIn(nextFps + 1, fpsCap)
+            nextFps = scaled
+        } else if (nextQuality < 86) {
+            nextQuality = min(86, nextQuality + 12)
+        } else {
+            return null
+        }
+
+        val estNext = (actualBytes *
+            (nextFps.toDouble() / max(1, previous.targetFps)) *
+            (nextQuality.toDouble() / max(1, previous.quality))
+            ).toLong()
+
+        return previous.copy(
+            targetFps = nextFps,
+            quality = nextQuality,
+            estimatedBytes = estNext,
+            rationale = "FPS Boost: ${actualBytes / 1024}KB < ${targetBytes / 1024}KB -> ${nextFps}fps Q$nextQuality"
         )
     }
 
@@ -298,8 +330,7 @@ object AdaptiveFpsController {
         val options = candidates.map { (dim, fps, q) ->
             val aspect = aspectSize(meta.width, meta.height, meta.rotationDegrees, dim)
             val estWebpBytes = estimateFrameBytes(aspect.first, aspect.second, q, complexity) * fps * durSec
-            val estTotalBytes = estWebpBytes + estAudioBytes + 12_288.0
-            val estKb = (estTotalBytes / 1024.0).roundToInt().coerceAtLeast(24)
+            val estKb = (estWebpBytes / 1024.0).roundToInt().coerceAtLeast(24)
             StickerPresetOption(
                 id = "${dim}p_${fps}fps",
                 label = "${dim}px • ${fps}fps",
@@ -307,8 +338,8 @@ object AdaptiveFpsController {
                 fps = fps,
                 quality = q,
                 estimatedKb = estKb,
-                fits500Kb = estTotalBytes <= 512_000.0,
-                fits1Mb = estTotalBytes <= HARD_MAX_BYTES.toDouble(),
+                fits500Kb = estWebpBytes <= 512_000.0,
+                fits1Mb = estWebpBytes <= HARD_MAX_BYTES.toDouble(),
                 recommended = false
             )
         }

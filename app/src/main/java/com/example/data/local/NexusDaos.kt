@@ -45,11 +45,17 @@ interface MessageRecordDao {
     @Query("SELECT * FROM message_records WHERE isDeleted = 1 ORDER BY deletedAt DESC LIMIT :limit")
     fun observeDeleted(limit: Int = 100): Flow<List<MessageRecordEntity>>
 
+    @Query("SELECT * FROM message_records WHERE isEdited = 1 ORDER BY editedAt DESC LIMIT :limit")
+    fun observeEdited(limit: Int = 100): Flow<List<MessageRecordEntity>>
+
     @Query("SELECT COUNT(*) FROM message_records")
     fun observeTotalCount(): Flow<Int>
 
     @Query("SELECT COUNT(*) FROM message_records WHERE isDeleted = 1")
     fun observeDeletedCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM message_records WHERE isEdited = 1")
+    fun observeEditedCount(): Flow<Int>
 
     @Query("SELECT * FROM message_records WHERE messageId = :messageId LIMIT 1")
     suspend fun getById(messageId: String): MessageRecordEntity?
@@ -59,6 +65,9 @@ interface MessageRecordDao {
 
     @Query("UPDATE message_records SET isDeleted = 1, deletedAt = :deletedAt WHERE messageId = :messageId")
     suspend fun markDeleted(messageId: String, deletedAt: Long): Int
+
+    @Query("UPDATE message_records SET isEdited = 1, editedText = :editedText, editedAt = :editedAt WHERE messageId = :messageId")
+    suspend fun markEdited(messageId: String, editedText: String, editedAt: Long): Int
 
     @Query("UPDATE message_records SET mediaPath = :path, mediaSizeBytes = :size, mediaAvailable = :available WHERE messageId = :messageId")
     suspend fun updateMedia(messageId: String, path: String?, size: Long, available: Boolean)
